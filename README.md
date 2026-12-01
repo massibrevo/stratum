@@ -16,7 +16,7 @@ python3 workbench/server.py --db stratum-demo --demo --open
 
 The sample workspace opens with a sales query. Run SQL from the editor, click a table to inspect its columns, or import your own CSV. Results can be paginated, charted, or exported. The workbench listens only on the loopback address it prints.
 
-![Stratum Workbench showing a SQL query and sales results](docs/workbench.png)
+![Stratum's notebook-style SQL editor showing a query and its sales results](docs/workbench.png)
 
 ## Use the CLI or C++ library
 

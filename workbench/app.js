@@ -33,6 +33,7 @@ const state = {
   tabs: [],
   active: null,
   nextId: 1,
+  nextExecution: 1,
   ready: false,
   workspace: "",
   history: [],
@@ -41,6 +42,7 @@ const state = {
   openTables: new Set(),
   tableErrors: new Map(),
   catalogRevision: 0,
+  catalogError: "",
   pageSize: 25,
 };
 
@@ -106,7 +108,7 @@ function restore() {
 function makeTab(title, sql) {
   const id = state.nextId++;
   return { id, title: title || `Query ${id}`, sql, result: null, plan: null, error: "",
-    pending: "", view: "table", page: 0, metric: null };
+    pending: "", execution: null, resultSource: null, view: "table", page: 0, metric: null };
 }
 
 function addTab(title = "", sql = "") {
@@ -122,6 +124,7 @@ function addTab(title = "", sql = "") {
 
 function selectTab(tab) {
   state.active = tab.id;
+  $("query-title").textContent = tab.title;
   editor.value = tab.sql;
   editor.setSelectionRange(0, 0);
   editor.scrollTop = 0;
@@ -150,10 +153,13 @@ function paintTabs() {
   for (const tab of state.tabs) {
     const current = tab.id === state.active;
     const wrapper = element("div", `editor-tab${current ? " is-active" : ""}`);
-    const main = element("button", "", tab.title);
+    const main = element("button");
     main.type = "button";
     main.title = tab.title;
     main.setAttribute("aria-pressed", String(current));
+    const icon = element("span", "query-icon");
+    icon.setAttribute("aria-hidden", "true");
+    main.append(icon, element("span", "tab-label", tab.title));
     main.addEventListener("click", () => selectTab(tab));
     const close = element("button", "close-tab", "×");
     close.type = "button";
@@ -191,7 +197,8 @@ function paintEditor() {
     for (const token of sql.matchAll(sqlTokens)) {
       const [text] = token;
       const style = text.startsWith("--") || text.startsWith("/*") ? "sql-comment" :
-        /^['"]/.test(text) ? "sql-string" :
+        text.startsWith("'") ? "sql-string" :
+        text.startsWith('"') ? "sql-identifier" :
         /^\d/.test(text) ? "sql-number" :
         keywords.has(text.toLowerCase()) ? "sql-keyword" : "";
       fragment.append(sql.slice(position, token.index));
@@ -214,6 +221,11 @@ function paintControls() {
   $("explain-query").disabled = disabled;
   $("run-label").textContent = tab?.pending === "query" ? "Running…" : "Run query";
   $("explain-query").textContent = tab?.pending === "plan" ? "Planning…" : "Explain";
+  $("input-prompt").textContent = tab?.pending === "query" ? "[*]:" : `[${tab?.execution ?? " "}]:`;
+}
+
+function paintResultAge(tab) {
+  $("previous-run").hidden = !tab?.result || tab.view === "plan" || tab.resultSource === tab.sql;
 }
 
 let saveTimer;
@@ -222,6 +234,7 @@ function editorInput() {
   if (!tab) return;
   tab.sql = editor.value;
   paintEditor();
+  paintResultAge(tab);
   clearTimeout(saveTimer);
   saveTimer = setTimeout(store, 200);
 }
@@ -235,6 +248,7 @@ async function requestCatalog(reset = false) {
     const catalog = await request("/api/catalog");
     if (ticket !== state.catalogRevision) return;
     state.tables = catalog.rows.map(([name]) => name);
+    state.catalogError = "";
     if (reset) {
       state.schemas.clear();
       state.tableErrors.clear();
@@ -248,8 +262,8 @@ async function requestCatalog(reset = false) {
     }
   } catch (error) {
     if (ticket !== state.catalogRevision) return;
-    $("tables").replaceChildren(element("p", "side-note", error.message));
-    $("table-count").textContent = "";
+    state.catalogError = error.message;
+    paintCatalog();
   }
 }
 
@@ -283,10 +297,16 @@ function paintCatalog() {
   const list = $("tables");
   const focused = document.activeElement?.classList.contains("table-button")
     ? document.activeElement.dataset.table : null;
-  $("table-count").textContent = String(state.tables.length);
+  const filter = $("filter-tables").value.trim().toLowerCase();
+  const visible = filter ? state.tables.filter((name) => name.toLowerCase().includes(filter)) : state.tables;
   list.replaceChildren();
-  if (!state.tables.length) list.append(element("p", "side-note", "No tables yet."));
-  for (const name of state.tables) {
+  $("table-count").textContent = state.catalogError ? "" : String(state.tables.length);
+  if (state.catalogError || !visible.length) {
+    list.append(element("p", "side-note", state.catalogError ||
+      (state.tables.length ? "No matching tables." : "No tables yet.")));
+    return;
+  }
+  for (const name of visible) {
     const isOpen = state.openTables.has(name);
     const item = element("div", "table-item");
     const button = element("button", "table-button");
@@ -358,6 +378,8 @@ async function run(tab, explaining) {
   const sql = tab && queryText(tab);
   if (!state.ready || !sql || tab.pending) return;
   tab.pending = explaining ? "plan" : "query";
+  const draft = tab.sql;
+  if (!explaining) tab.execution = state.nextExecution++;
   tab.error = "";
   if (tab.id === state.active) {
     paintControls();
@@ -371,6 +393,7 @@ async function run(tab, explaining) {
       tab.view = "plan";
     } else {
       tab.result = result;
+      tab.resultSource = draft;
       tab.plan = null;
       tab.page = 0;
       tab.metric = null;
@@ -418,10 +441,9 @@ function renderTable(tab) {
   const start = tab.page * state.pageSize;
   const displayed = rows.slice(start, start + state.pageSize);
   const scroll = element("div", "table-scroll");
-  if (columns.length > 8 || rows.length > 11) {
-    scroll.tabIndex = 0;
-    scroll.setAttribute("aria-label", "Scrollable query result");
-  }
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "region");
+  scroll.setAttribute("aria-label", "Scrollable query result");
   const table = element("table", "result-table");
   table.setAttribute("aria-label", "Query result");
   const headings = table.createTHead().insertRow();
@@ -526,6 +548,10 @@ function paintResults() {
   const shape = chartShape(tab?.result);
   const plan = tab?.view === "plan" ? tab.plan : null;
   const result = plan || tab?.result;
+  const showPrompt = Boolean(tab?.result && tab.execution !== null && !plan && !tab.pending && !tab.error);
+  $("output-prompt").hidden = !showPrompt;
+  $("output-prompt").textContent = showPrompt ? `[${tab.execution}]:` : "";
+  paintResultAge(tab);
   resultContent.replaceChildren();
   $("result-metrics").hidden = true;
   $("results-footer").hidden = true;
@@ -686,6 +712,12 @@ function attachEvents() {
   editor.addEventListener("keyup", paintCursor);
   editor.addEventListener("select", paintCursor);
   editor.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Enter" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      if (!event.repeat) void run(activeTab(), false);
+      return;
+    }
     if (event.key === "Escape") {
       navigateAfterEscape = true;
       return;
@@ -700,9 +732,10 @@ function attachEvents() {
   });
   editor.addEventListener("blur", () => { navigateAfterEscape = false; });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !document.querySelector("dialog[open]")) {
+    if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey) &&
+        !document.querySelector("dialog[open]")) {
       event.preventDefault();
-      void run(activeTab(), false);
+      if (!event.repeat) void run(activeTab(), false);
     }
     if (event.key === "Escape" && $("sidebar").classList.contains("is-open")) setSidebar(false);
   });
@@ -710,6 +743,7 @@ function attachEvents() {
   $("explain-query").addEventListener("click", () => { void run(activeTab(), true); });
   $("new-query").addEventListener("click", () => { if (addTab()) editor.focus(); });
   $("refresh-tables").addEventListener("click", () => { void requestCatalog(true); });
+  $("filter-tables").addEventListener("input", paintCatalog);
   $("open-sidebar").addEventListener("click", () => setSidebar(true));
   $("close-sidebar").addEventListener("click", () => setSidebar(false));
   $("show-history").addEventListener("click", showHistory);
@@ -750,7 +784,6 @@ function attachEvents() {
   $("page-prev").addEventListener("click", () => { activeTab().page--; paintResults(); });
   $("page-next").addEventListener("click", () => { activeTab().page++; paintResults(); });
   window.addEventListener("pagehide", store);
-  if (/Mac|iPhone|iPad/.test(navigator.platform)) $("command-key").textContent = "⌘";
 }
 
 async function start() {

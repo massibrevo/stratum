@@ -12,12 +12,22 @@
 </head>
 <body>
   <button type="button" class="sidebar-scrim" id="close-sidebar" aria-label="Close database sidebar" hidden></button>
-  <aside class="sidebar" id="sidebar" aria-label="Database sidebar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-      <div><strong>Stratum</strong><small>Workbench</small></div>
+  <header class="topbar">
+    <div class="topbar-start">
+      <button type="button" class="icon-button menu-button" id="open-sidebar" title="Open database sidebar" aria-label="Open database sidebar" aria-controls="sidebar" aria-expanded="false">☰</button>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <strong>Stratum</strong>
+      </div>
+      <span class="workspace-label">SQL workbench</span>
     </div>
+    <div class="topbar-actions">
+      <span class="connection"><i aria-hidden="true"></i><span id="connection-text">Connecting</span></span>
+      <button id="show-history" class="button button-quiet" type="button"><span aria-hidden="true">◷</span> History</button>
+    </div>
+  </header>
 
+  <aside class="sidebar" id="sidebar" aria-label="Database sidebar">
     <div class="database-card">
       <span class="database-icon" aria-hidden="true"></span>
       <div><span class="database-label">Database</span><strong id="database-name">Connecting…</strong></div>
@@ -30,6 +40,10 @@
         <h2 id="tables-heading">Tables <span id="table-count" class="count"></span></h2>
         <button id="refresh-tables" class="icon-button" type="button" title="Refresh tables" aria-label="Refresh tables">↻</button>
       </div>
+      <label class="catalog-search">
+        <span class="search-icon" aria-hidden="true"></span>
+        <input id="filter-tables" type="search" aria-label="Filter tables" placeholder="Filter tables" autocomplete="off">
+      </label>
       <div class="tables" id="tables"><p class="side-note">Loading tables…</p></div>
     </section>
 
@@ -41,80 +55,80 @@
     </section>
 
     <footer class="sidebar-footer">
-      <span class="connection"><i aria-hidden="true"></i><span id="connection-text">Connecting</span></span>
+      <span>Stratum engine</span>
       <span id="engine-version" class="engine-version"></span>
     </footer>
   </aside>
 
   <main>
-    <header class="topbar">
-      <div class="breadcrumb">
-        <button type="button" class="icon-button menu-button" id="open-sidebar" title="Open database sidebar" aria-label="Open database sidebar">☰</button>
-        <span>Workspace</span><span class="breadcrumb-slash" aria-hidden="true">/</span><strong>SQL editor</strong>
+    <div class="workspace-chrome">
+      <div class="tab-strip">
+        <div class="editor-tabs" id="editor-tabs" aria-label="Open queries"></div>
+        <button id="new-query" class="icon-button new-query" type="button" title="New query" aria-label="New query">+</button>
       </div>
-      <button id="show-history" class="button button-quiet" type="button"><span aria-hidden="true">◷</span> History</button>
-    </header>
+      <div class="editor-toolbar" aria-label="Query actions">
+        <button type="button" id="run-query" class="button button-primary" aria-keyshortcuts="Shift+Enter Control+Enter Meta+Enter"><span class="play-icon" aria-hidden="true"></span><span id="run-label">Run query</span></button>
+        <button type="button" id="explain-query" class="button button-quiet">Explain</button>
+        <span class="language-label">SQL</span>
+      </div>
+    </div>
 
     <div class="workspace">
-      <div class="workspace-heading">
-        <div>
-          <h1>Query workspace</h1>
-        </div>
-        <button id="new-query" class="button button-secondary" type="button"><span aria-hidden="true">＋</span> New query</button>
-      </div>
-
-      <section class="panel editor-panel" aria-label="SQL editor">
-        <div class="editor-toolbar">
-          <div class="editor-tabs" id="editor-tabs" aria-label="Open queries"></div>
-          <div class="editor-actions">
-            <button type="button" id="explain-query" class="button button-quiet">Explain</button>
-            <button type="button" id="run-query" class="button button-primary"><span class="play-icon" aria-hidden="true"></span><span id="run-label">Run query</span></button>
-          </div>
-        </div>
-        <div class="editor-frame">
-          <div class="line-gutter" aria-hidden="true"><pre id="line-numbers">1</pre></div>
-          <div class="editor-input">
-            <pre id="highlight" aria-hidden="true"></pre>
-            <textarea id="sql" aria-label="SQL statement" placeholder="SELECT * FROM your_table LIMIT 25;" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
-          </div>
-        </div>
-        <div class="editor-footer">
-          <span id="cursor-position">Ln 1, Col 1</span>
-          <span><kbd id="command-key">Ctrl</kbd> <kbd>Enter</kbd> to run</span>
-        </div>
-      </section>
-
-      <section class="panel result-panel" aria-labelledby="results-title" aria-busy="false" id="result-panel">
-        <div class="results-toolbar">
-          <div class="result-heading">
-            <h2 id="results-title">Results</h2>
-            <div class="result-tabs" aria-label="Result views">
-              <button type="button" data-view="table" aria-pressed="true">Table</button>
-              <button type="button" data-view="chart" aria-pressed="false" disabled>Chart</button>
-              <button type="button" data-view="plan" aria-pressed="false" disabled>Plan</button>
+      <article class="notebook" aria-labelledby="query-title">
+        <h1 id="query-title">Query workspace</h1>
+        <div class="notebook-cell">
+          <div class="cell-prompt" id="input-prompt" aria-hidden="true">[ ]:</div>
+          <section class="panel editor-panel" aria-label="SQL editor">
+            <div class="editor-frame">
+              <div class="line-gutter" aria-hidden="true"><pre id="line-numbers">1</pre></div>
+              <div class="editor-input">
+                <pre id="highlight" aria-hidden="true"></pre>
+                <textarea id="sql" aria-label="SQL statement" aria-describedby="run-shortcut" placeholder="SELECT * FROM your_table LIMIT 25;" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+              </div>
             </div>
-          </div>
-          <button type="button" id="export" class="button button-secondary" disabled><span aria-hidden="true">↓</span> Export CSV</button>
+            <div class="editor-footer">
+              <span id="cursor-position">Ln 1, Col 1</span>
+              <span id="run-shortcut"><kbd>Shift</kbd> <kbd>Enter</kbd> to run</span>
+            </div>
+          </section>
         </div>
 
-        <div class="result-metrics" id="result-metrics" hidden>
-          <span class="metric-state"><i aria-hidden="true"></i> <span id="result-status"></span></span>
-          <span id="elapsed" class="metric"></span>
-          <span id="scanned" class="metric"></span>
+        <div class="notebook-cell output-cell">
+          <div class="cell-prompt output-prompt" id="output-prompt" aria-hidden="true" hidden></div>
+          <section class="panel result-panel" aria-labelledby="results-title" aria-busy="false" id="result-panel">
+            <div class="results-toolbar">
+              <div class="result-heading">
+                <h2 id="results-title">Results</h2>
+                <div class="result-tabs" aria-label="Result views">
+                  <button type="button" data-view="table" aria-pressed="true">Table</button>
+                  <button type="button" data-view="chart" aria-pressed="false" disabled>Chart</button>
+                  <button type="button" data-view="plan" aria-pressed="false" disabled>Plan</button>
+                </div>
+              </div>
+              <button type="button" id="export" class="button button-secondary" disabled><span aria-hidden="true">↓</span> Export CSV</button>
+            </div>
+
+            <div class="result-metrics" id="result-metrics" hidden>
+              <span class="metric-state"><i aria-hidden="true"></i> <span id="result-status"></span></span>
+              <span id="elapsed" class="metric"></span>
+              <span id="scanned" class="metric"></span>
+              <span id="previous-run" class="metric previous-run" hidden>Previous run</span>
+            </div>
+            <div class="result-content" id="result-content" aria-live="polite">
+              <div class="empty-state"><strong>Run a query to see results</strong><p>Import a CSV or open a sample query to get started.</p></div>
+            </div>
+            <div class="results-footer" id="results-footer" hidden>
+              <span id="page-range"></span>
+              <div class="pagination">
+                <label for="page-size">Rows per page</label>
+                <select id="page-size"><option>25</option><option>50</option><option>100</option></select>
+                <button class="icon-button" id="page-prev" type="button" title="Previous page" aria-label="Previous page">‹</button>
+                <button class="icon-button" id="page-next" type="button" title="Next page" aria-label="Next page">›</button>
+              </div>
+            </div>
+          </section>
         </div>
-        <div class="result-content" id="result-content" aria-live="polite">
-          <div class="empty-state"><strong>Run a query to see results</strong><p>Import a CSV or open a sample query to get started.</p></div>
-        </div>
-        <div class="results-footer" id="results-footer" hidden>
-          <span id="page-range"></span>
-          <div class="pagination">
-            <label for="page-size">Rows per page</label>
-            <select id="page-size"><option>25</option><option>50</option><option>100</option></select>
-            <button class="icon-button" id="page-prev" type="button" title="Previous page" aria-label="Previous page">‹</button>
-            <button class="icon-button" id="page-next" type="button" title="Next page" aria-label="Next page">›</button>
-          </div>
-        </div>
-      </section>
+      </article>
       <div id="toast" class="toast" role="status" hidden></div>
     </div>
   </main>

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Restyled the local workbench with notebook execution prompts, compact query tabs, and a light catalog. Added table filtering and Shift+Enter execution.
+
 ## 0.2.0 — 2026-12-01
 
 - Added local persistent and in-memory databases with SQL DDL, DML, and analytical queries.

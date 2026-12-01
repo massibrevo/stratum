@@ -48,7 +48,7 @@ python3 workbench/server.py --db stratum-demo --demo --open
 
 `--demo` adds a 144-row synthetic sales table if missing. Omit it for your own data. `--open` opens the default browser. Alternatively, visit the printed loopback address. Use `--port 0` for an available port or `--binary` to select a different build.
 
-Use **Import CSV** to upload a headered file. The workbench suggests a table name. Expand a table in the sidebar for schema and preview access. Run an entire statement or the selected portion with **Run query**, Command+Enter, or Ctrl+Enter. Press Escape then Tab to leave the editor by keyboard. **Explain** shows the execution plan for a SELECT. History and SQL drafts are scoped to this database in browser storage. The UI previews up to 1,000 result rows. Export from the CLI when you need more rows. Workbench uploads are limited to 32 MiB, and the CLI can import larger data that fits in memory.
+Use **Import CSV** to upload a headered file. The workbench suggests a table name. Filter the table list by name or expand a table to see its schema and preview its rows. Run an entire statement or the selected portion with **Run query**, Shift+Enter in the editor, Command+Enter, or Ctrl+Enter. The prompt shows the execution number for the current browser session. Press Escape then Tab to leave the editor by keyboard. **Explain** shows the execution plan for a SELECT. History and SQL drafts are scoped to this database in browser storage. The UI previews up to 1,000 result rows. Export from the CLI when you need more rows. Workbench uploads are limited to 32 MiB, and the CLI can import larger data that fits in memory.
 
 A CMake installation puts the workbench under its data directory. With the default install directories:
 
