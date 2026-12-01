@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -80,9 +81,18 @@ struct Projection {
     std::string alias;
 };
 
+struct Select;
+
 struct Source {
     std::string table;
     std::string alias;
+    std::unique_ptr<Select> query;
+};
+
+struct CommonTable {
+    std::string name;
+    std::vector<std::string> columns;
+    std::unique_ptr<Select> query;
 };
 
 struct Join {
@@ -99,6 +109,7 @@ struct Order {
 };
 
 struct Select {
+    std::vector<CommonTable> common_tables;
     std::vector<Projection> projections;
     std::optional<Source> from;
     std::vector<Join> joins;

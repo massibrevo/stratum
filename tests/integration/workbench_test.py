@@ -43,7 +43,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="stratum-integration-") as temporary:
         process = subprocess.Popen(
             [sys.executable, server, "--binary", binary, "--db", Path(temporary) / "database",
-             "--port", "0", "--demo"],
+             "--port", "0", "--demo", "--query-scan-limit", "1500"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
@@ -55,6 +55,15 @@ def main():
             assert call(parts, "GET", "/api/catalog", host="untrusted.test")[0] == 403
             assert call(parts, "POST", "/api/query", b"{}", "application/json", origin=False)[0] == 403
             assert query(parts, "SELECT COUNT(*) FROM sales")["rows"] == [["144"]]
+            grouped = query(parts, "WITH q AS (SELECT units FROM sales) SELECT SUM(units) FROM q")
+            assert grouped["rows"] == [["1438"]], grouped
+            assert grouped["metrics"]["storageBytesRead"] > 0, grouped
+            status, payload = call(
+                parts, "POST", "/api/query",
+                json.dumps({"sql": "SELECT COUNT(*) FROM sales a JOIN sales b ON a.order_id <> b.order_id"}).encode(),
+                "application/json",
+            )
+            assert status == 400 and "row scan limit" in json.loads(payload)["error"], payload
             assert query(parts, "SELECT 9223372036854775807, NULL")["rows"] == [["9223372036854775807", None]]
             assert query(parts, "EXPLAIN SELECT SUM(revenue) FROM sales")["rows"]
             status, payload = call(parts, "POST", "/api/import?table=notes",

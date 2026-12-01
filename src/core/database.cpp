@@ -23,6 +23,12 @@ QueryResult changed(std::size_t count, std::size_t scanned = 0) {
     return result;
 }
 
+QueryResult changed(std::size_t count, const QueryMetrics& metrics) {
+    auto result = changed(count);
+    result.metrics = metrics;
+    return result;
+}
+
 [[noreturn]] void sql_error(std::string message) {
     throw Error(ErrorCode::sql_semantic, std::move(message));
 }
@@ -103,12 +109,13 @@ class Statements {
             sql_error("table '" + create.table + "' already exists");
         }
         if (create.select) {
-            const auto result = execute_select(std::move(*create.select), catalog_, {});
+            const auto result =
+                execute_select(std::move(*create.select), catalog_, source_options());
             TableBuilder builder(schema_from_result(result), result.rows.size());
             for (const auto& row : result.rows)
                 builder.append(row);
             catalog_.put(create.table, std::move(builder).finish());
-            return changed(result.rows.size(), result.metrics.rows_scanned);
+            return changed(result.rows.size(), result.metrics);
         }
         TableBuilder builder(Schema(std::move(create.columns)));
         catalog_.put(create.table, std::move(builder).finish());
@@ -131,7 +138,8 @@ class Statements {
         const auto table = catalog_.load(insert.table);
         const auto columns = insert_columns(table->schema(), insert);
         if (insert.select) {
-            const auto result = execute_select(std::move(*insert.select), catalog_, {});
+            const auto result =
+                execute_select(std::move(*insert.select), catalog_, source_options());
             if (result.columns.size() != columns.size()) {
                 sql_error("SELECT width does not match the INSERT column list");
             }
@@ -145,7 +153,7 @@ class Statements {
             }
             if (!result.rows.empty())
                 catalog_.put(insert.table, std::move(builder).finish());
-            return changed(result.rows.size(), result.metrics.rows_scanned);
+            return changed(result.rows.size(), result.metrics);
         }
         TableBuilder builder(*table, insert.rows.size());
         std::vector<Value> row(table->schema().size());
@@ -166,6 +174,9 @@ class Statements {
 
     QueryResult operator()(Update statement) const {
         const auto lock = catalog_.lock_writer();
+        if (options_.max_scan_rows) {
+            require_scan_budget(catalog_.open_scan(statement.table)->row_count());
+        }
         const auto table = catalog_.load(statement.table);
         std::vector<Field> fields;
         add_fields(fields, *table, statement.table, 0);
@@ -204,12 +215,19 @@ class Statements {
 
     QueryResult operator()(Delete statement) const {
         const auto lock = catalog_.lock_writer();
-        const auto table = catalog_.load(statement.table);
         if (!statement.where) {
-            TableBuilder builder(table->schema());
+            auto scan = catalog_.open_scan(statement.table);
+            TableBuilder builder(scan->schema());
+            auto result = changed(scan->row_count());
+            result.metrics.storage_bytes_read = scan->bytes_read();
+            scan.reset();
             catalog_.put(statement.table, std::move(builder).finish());
-            return changed(table->row_count());
+            return result;
         }
+        if (options_.max_scan_rows) {
+            require_scan_budget(catalog_.open_scan(statement.table)->row_count());
+        }
+        const auto table = catalog_.load(statement.table);
         std::vector<Field> fields;
         add_fields(fields, *table, statement.table, 0);
         bind_where(statement.where, fields);
@@ -242,12 +260,13 @@ class Statements {
     }
 
     QueryResult operator()(const Describe& describe) const {
-        const auto summary = catalog_.summarize(describe.table);
+        const auto scan = catalog_.open_scan(describe.table);
         QueryResult result;
+        result.metrics.storage_bytes_read = scan->bytes_read();
         result.columns = {{"column", DataType::string},
                           {"type", DataType::string},
                           {"nullable", DataType::boolean}};
-        for (const auto& column : summary.schema.columns()) {
+        for (const auto& column : scan->schema().columns()) {
             if (!append(result, {column.name, std::string(type_name(column.type)),
                                  column.nullable ? Boolean::true_value : Boolean::false_value}))
                 break;
@@ -256,6 +275,16 @@ class Statements {
     }
 
   private:
+    [[nodiscard]] QueryOptions source_options() const {
+        return {.max_scan_rows = options_.max_scan_rows};
+    }
+
+    void require_scan_budget(std::size_t rows) const {
+        if (options_.max_scan_rows && rows > *options_.max_scan_rows) {
+            throw Error(ErrorCode::resource_limit, "query exceeded the row scan limit");
+        }
+    }
+
     bool append(QueryResult& result, std::vector<Value> row) const {
         if (options_.max_rows && result.rows.size() == *options_.max_rows) {
             result.truncated = true;

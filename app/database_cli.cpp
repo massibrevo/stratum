@@ -54,6 +54,8 @@ Arguments parse(std::span<char*> args, bool is_import) {
             result.import.all_text = true;
         } else if (!is_import && arg == "--max-rows" && !result.query.max_rows) {
             result.query.max_rows = parse_limit(take_value(args, index), arg);
+        } else if (!is_import && arg == "--max-scan-rows" && !result.query.max_scan_rows) {
+            result.query.max_scan_rows = parse_limit(take_value(args, index), arg);
         } else if (!is_import && !result.statement && (arg == "--" || !arg.starts_with("--"))) {
             result.statement = arg == "--" ? take_value(args, index) : arg;
         } else {
@@ -194,6 +196,7 @@ void json_result(const QueryResult& result) {
         std::cout << "null";
     std::cout << ",\"truncated\":" << (result.truncated ? "true" : "false")
               << ",\"metrics\":{\"rowsScanned\":" << result.metrics.rows_scanned
+              << ",\"storageBytesRead\":" << result.metrics.storage_bytes_read
               << ",\"elapsedMs\":" << elapsed << "}}\n";
 }
 

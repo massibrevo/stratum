@@ -14,6 +14,8 @@ namespace {
 constexpr std::size_t max_tokens = 100000;
 constexpr std::size_t max_depth = 96;
 constexpr std::size_t max_sources = 16;
+constexpr std::size_t max_query_depth = 16;
+constexpr std::size_t max_common_tables = 32;
 
 enum class TokenKind { word, identifier, string, number, symbol, end };
 
@@ -229,13 +231,12 @@ class Parser {
     }
 
     Statement statement() {
-        if (match("select"))
-            return select();
+        if (at("select") || at("with"))
+            return query();
         if (match("explain")) {
-            expect("select");
-            auto query = select();
-            query.explain = true;
-            return query;
+            auto explained = query();
+            explained.explain = true;
+            return explained;
         }
         if (match("create"))
             return create();
@@ -263,7 +264,8 @@ class Parser {
         }
         if (match("describe") || match("desc"))
             return Describe{name()};
-        fail("expected SELECT, EXPLAIN, CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, SHOW "
+        fail("expected SELECT, WITH, EXPLAIN, CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, "
+             "SHOW "
              "TABLES, or DESCRIBE");
     }
 
@@ -293,8 +295,7 @@ class Parser {
         }
         result.table = name();
         if (match("as")) {
-            expect("select");
-            result.select = select();
+            result.select = query();
             return result;
         }
         expect("(");
@@ -322,8 +323,8 @@ class Parser {
             } while (match(","));
             expect(")");
         }
-        if (match("select")) {
-            result.select = select();
+        if (at("select") || at("with")) {
+            result.select = query();
             return result;
         }
         expect("values");
@@ -362,15 +363,53 @@ class Parser {
         return static_cast<std::size_t>(value);
     }
 
-    Source source() {
-        Source item{name(), {}};
-        if (match("as") || (name_at() && !clause(current()))) {
-            item.alias = name();
+    Source source(std::size_t depth) {
+        Source item;
+        if (match("(")) {
+            item.query = std::make_unique<Select>(query(depth + 1));
+            expect(")");
+        } else {
+            item.table = name();
         }
+        if (match("as") || (name_at() && !clause(current())))
+            item.alias = name();
+        if (item.query && item.alias.empty())
+            fail("a derived table requires an alias");
         return item;
     }
 
-    Select select() {
+    Select query(std::size_t depth = 0) {
+        if (depth >= max_query_depth)
+            fail("query nesting is too deep");
+        std::vector<CommonTable> definitions;
+        if (match("with")) {
+            if (at("recursive"))
+                fail("WITH RECURSIVE is not supported");
+            do {
+                if (definitions.size() == max_common_tables)
+                    fail("too many common tables");
+                CommonTable definition;
+                definition.name = name();
+                if (match("(")) {
+                    do {
+                        definition.columns.push_back(name());
+                    } while (match(","));
+                    expect(")");
+                }
+                expect("as");
+                expect("(");
+                definition.query = std::make_unique<Select>(query(depth + 1));
+                expect(")");
+                definitions.push_back(std::move(definition));
+            } while (match(","));
+        }
+        expect("select");
+        auto result = select(depth);
+        result.common_tables = std::move(definitions);
+        return result;
+    }
+
+    Select select(std::size_t depth) {
         Select result;
         result.distinct = match("distinct");
         if (!result.distinct)
@@ -383,7 +422,7 @@ class Parser {
             result.projections.push_back(std::move(item));
         } while (match(","));
         if (match("from")) {
-            result.from = source();
+            result.from = source(depth);
             while (at("join") || at("inner") || at("left")) {
                 if (result.joins.size() + 1 >= max_sources) {
                     fail("too many joined tables");
@@ -394,7 +433,7 @@ class Parser {
                 else
                     match("inner");
                 expect("join");
-                auto right = source();
+                auto right = source(depth);
                 expect("on");
                 result.joins.push_back({std::move(right), expression(), left});
             }

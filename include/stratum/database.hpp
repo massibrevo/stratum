@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -21,8 +22,9 @@ struct ResultColumn {
 
 /** Work measured by a statement on the calling thread. */
 struct QueryMetrics {
-    std::size_t rows_scanned = 0;       ///< Rows visited in scans and join index construction.
-    std::chrono::nanoseconds elapsed{}; ///< Elapsed time including catalog access.
+    std::size_t rows_scanned = 0;         ///< Rows visited in scans and join index construction.
+    std::chrono::nanoseconds elapsed{};   ///< Elapsed time including catalog access.
+    std::uint64_t storage_bytes_read = 0; ///< Logical snapshot bytes read by query operators.
 };
 
 /** An owned statement result. Mutations report the affected row count. */
@@ -36,7 +38,10 @@ struct QueryResult {
 
 /** Client-side execution and result limits. */
 struct QueryOptions {
-    std::optional<std::size_t> max_rows; ///< Caps returned rows independently of SQL LIMIT.
+    std::optional<std::size_t> max_rows =
+        std::nullopt; ///< Caps returned rows independently of SQL LIMIT.
+    std::optional<std::size_t> max_scan_rows =
+        std::nullopt; ///< Maximum row visits across the statement.
 };
 
 /** CSV import settings. Without a schema, types are inferred from the complete file. */

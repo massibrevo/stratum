@@ -24,6 +24,7 @@ enum class ErrorCode {
     database_io,     ///< A database directory or table file could not be accessed.
     database_format, ///< A persisted file has an invalid or unsupported format.
     database_busy,   ///< Another writer holds the database lock.
+    resource_limit,  ///< An execution budget was exceeded.
 };
 
 /** Expected errors reported by the library. what() contains human-readable context. */

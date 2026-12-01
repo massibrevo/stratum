@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from threading import BoundedSemaphore
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
@@ -19,6 +21,7 @@ SQL_LIMIT = 1024 * 1024
 UPLOAD_LIMIT = 32 * 1024 * 1024
 RESULT_LIMIT = 16 * 1024 * 1024
 PREVIEW_ROWS = 1000
+READ_QUERY = re.compile(r"(select|with|explain|show|describe|desc)\b", re.IGNORECASE)
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -47,22 +50,48 @@ def locate_binary(explicit):
     raise ValueError("Build Stratum first or pass --binary /path/to/stratum")
 
 
+def is_read_query(sql):
+    position = 0
+    while position < len(sql):
+        if sql[position].isspace():
+            position += 1
+        elif sql.startswith("--", position):
+            newline = sql.find("\n", position + 2)
+            if newline == -1:
+                return False
+            position = newline + 1
+        elif sql.startswith("/*", position):
+            end = sql.find("*/", position + 2)
+            if end == -1:
+                return False
+            position = end + 2
+        else:
+            return bool(READ_QUERY.match(sql, position))
+    return False
+
+
 class Workspace:
-    def __init__(self, binary, database, demo):
+    def __init__(self, binary, database, demo, query_scan_limit, max_concurrent):
         self.binary = str(binary)
         self.database = database
         self.demo = demo
+        self.query_scan_limit = query_scan_limit
+        self.engine_slots = BoundedSemaphore(max_concurrent)
         self.workspace_id = sha256(str(database).encode()).hexdigest()[:16]
         result = subprocess.run([self.binary, "--version"], check=True, capture_output=True,
                                 text=True, timeout=10)
         self.version = result.stdout.strip().removeprefix("stratum ")
 
     def run(self, args, data=None, timeout=None):
+        if not self.engine_slots.acquire(blocking=False):
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "Stratum is busy. Retry after a query finishes.")
         try:
             result = subprocess.run([self.binary, *args, "--db", str(self.database), "--json"],
                                     input=data, capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as error:
             raise RequestError(HTTPStatus.GATEWAY_TIMEOUT, "The read query exceeded 60 seconds.") from error
+        finally:
+            self.engine_slots.release()
         if result.returncode:
             message = result.stderr.decode("utf-8", "replace").strip().removeprefix("stratum: ")
             raise RequestError(HTTPStatus.BAD_REQUEST, message or "Stratum exited without a result.")
@@ -73,8 +102,9 @@ class Workspace:
 
     def query(self, sql, *, preview=True):
         args = ["sql", "--max-rows", str(PREVIEW_ROWS)] if preview else ["sql"]
-        read = re.match(r"\s*(select|explain|show|describe|desc)\b", sql, re.IGNORECASE)
-        return self.run(args, sql.encode("utf-8"), timeout=60 if read else None)
+        if self.query_scan_limit is not None:
+            args.extend(["--max-scan-rows", str(self.query_scan_limit)])
+        return self.run(args, sql.encode("utf-8"), timeout=60 if is_read_query(sql) else None)
 
     def import_csv(self, table, path, text=False):
         args = ["import", table, str(path)]
@@ -91,8 +121,8 @@ class Workspace:
 
 
 class WorkbenchServer(ThreadingHTTPServer):
-    def __init__(self, port, workspace):
-        super().__init__(("127.0.0.1", port), Handler)
+    def __init__(self, port, workspace, container):
+        super().__init__(("0.0.0.0" if container else "127.0.0.1", port), Handler)
         self.workspace = workspace
         self.authority = f"127.0.0.1:{self.server_port}"
         self.origin = f"http://{self.authority}"
@@ -228,16 +258,25 @@ def main():
     parser.add_argument("--port", type=int, default=8675, help="Local port, or 0 to choose a free port")
     parser.add_argument("--demo", action="store_true", help="Add the sample sales table if missing")
     parser.add_argument("--open", action="store_true", help="Open the local URL in the default browser")
+    parser.add_argument("--container", action="store_true",
+                        help="Listen on the container interface; publish the port only on host loopback")
+    parser.add_argument("--max-concurrent", type=int, default=4, help="Maximum concurrent engine processes")
+    parser.add_argument("--query-scan-limit", type=int, help="Maximum row visits per SQL statement")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    if not 1 <= args.max_concurrent <= 128:
+        parser.error("--max-concurrent must be between 1 and 128")
+    if args.query_scan_limit is not None and not 0 <= args.query_scan_limit <= sys.maxsize:
+        parser.error("--query-scan-limit must be a nonnegative integer in range")
     try:
-        workspace = Workspace(locate_binary(args.binary), args.db.expanduser().resolve(), args.demo)
+        workspace = Workspace(locate_binary(args.binary), args.db.expanduser().resolve(), args.demo,
+                              args.query_scan_limit, args.max_concurrent)
         if args.demo:
             workspace.load_sample()
         else:
             workspace.query("SHOW TABLES", preview=False)
-        with WorkbenchServer(args.port, workspace) as server:
+        with WorkbenchServer(args.port, workspace, args.container) as server:
             print(f"Stratum Workbench at {server.origin}", flush=True)
             if args.open:
                 webbrowser.open(server.origin)

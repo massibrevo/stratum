@@ -105,3 +105,23 @@ A separate one-million-row persistent run imported the same dataset with the exp
 | `SELECT transaction_id, amount FROM transactions ORDER BY amount DESC LIMIT 10` | 59.1 ms | 62.6 ms |
 
 The CLI timing includes process startup and JSON serialization. To reproduce it, import the one-million-row file with `stratum import transactions FILE --schema transaction_id:int64,country:string,amount:double,year:int64 --db PATH`, then time repeated `stratum sql --db PATH --json STATEMENT` invocations with a monotonic wall clock. The JSON `metrics.elapsedMs` field reports the engine interval.
+
+## v0.3.0 projected snapshot reads
+
+The projection benchmark generates a CSV with sequential IDs, a repeated text payload of a specified width, and integer amounts. It runs the same query against version 2 and version 1 snapshots using the v0.3.0 CLI as the reader in both cases. Build the v0.2.0 source tag separately to write the legacy file, or omit `--legacy-binary` to measure the current format alone.
+
+```sh
+cmake --preset release
+cmake --build --preset release
+python3 scripts/benchmark_projection.py --binary build/release/stratum \
+  --legacy-binary /path/to/stratum-v0.2.0 --rows 100000 --payload-bytes 512 --runs 5
+```
+
+Measured on 2026-12-01 on the Apple M3 Pro with Apple Clang 21.0.0, macOS 27.2, and the Release preset. Each snapshot had one warm-up and five fresh-process runs. The query `SELECT SUM(amount) FROM wide WHERE id % 2 = 0` returned 2,450,000 and visited 100,000 rows on both formats. The input was 52,178,908 bytes with SHA-256 `93aed3797e7b46d26e14c213865235219a5840ea4641a372e3408de9ff73d904`.
+
+| Snapshot format | Snapshot size | Logical bytes read | Median engine time | Median end-to-end CLI time |
+| --- | ---: | ---: | ---: | ---: |
+| Version 1 | 53,600,069 B | 53,600,069 B | 19.54 ms | 23.34 ms |
+| Version 2 | 53,600,093 B | 1,600,093 B | 3.31 ms | 6.13 ms |
+
+Version 2 avoided reading 97% of the snapshot by skipping the text column. The byte counts measure what the snapshot reader requests. OS cache state was uncontrolled. The benchmark reports the source data hash and reader binary hash alongside the median timings.

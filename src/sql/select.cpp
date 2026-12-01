@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -13,7 +14,6 @@ namespace stratum::detail {
 namespace {
 
 using enum Operation;
-using TablePtr = std::shared_ptr<const Table>;
 using Key = std::vector<Value>;
 using JoinIndex = std::unordered_map<Value, std::vector<std::size_t>, ValueHash, ValueEqual>;
 
@@ -26,39 +26,113 @@ struct JoinPlan {
     JoinIndex index;
 };
 
+struct PreparedSelect;
+
+struct Relation {
+    std::string name;
+    std::shared_ptr<TableScan> scan;
+    std::shared_ptr<PreparedSelect> definition;
+    std::vector<ResultColumn> columns;
+    std::optional<QueryResult> materialized;
+
+    [[nodiscard]] std::size_t row_count() const {
+        return scan ? scan->row_count() : materialized->rows.size();
+    }
+};
+
+using RelationPtr = std::shared_ptr<Relation>;
+using Scope = std::map<std::string, RelationPtr, std::less<>>;
+
 struct Plan {
-    std::vector<TablePtr> tables;
+    std::vector<RelationPtr> sources;
     std::vector<Field> fields;
     std::vector<JoinPlan> joins;
     std::vector<Aggregate> aggregates;
+    std::vector<bool> required;
+};
+
+struct PreparedSelect {
+    Select query;
+    Plan plan;
+    std::vector<ResultColumn> columns;
+    bool metadata_count = false;
+    std::size_t depth = 1;
+};
+
+struct QueryContext {
+    const Catalog& catalog;
+    std::optional<std::size_t> max_scan_rows;
+    Scope physical_tables;
+    QueryMetrics metrics;
+
+    void visit_rows(std::size_t count) {
+        const auto cap = max_scan_rows.value_or(std::numeric_limits<std::size_t>::max());
+        if (count > cap - metrics.rows_scanned) {
+            throw Error(ErrorCode::resource_limit, "query exceeded the row scan limit");
+        }
+        metrics.rows_scanned += count;
+    }
 };
 
 bool is_join_key(const Expr& expr) {
     return expr.operation == equal && expr.args[0].kind == ExprKind::column_slot &&
-           expr.args[1].kind == ExprKind::column_slot;
+           expr.args[1].kind == ExprKind::column_slot && expr.args[0].type && expr.args[1].type;
 }
 
-void add_source(Plan& plan, const Source& source, const Catalog& catalog,
-                std::unordered_map<std::string_view, TablePtr>& snapshots) {
-    const std::string_view alias = source.alias.empty() ? source.table : source.alias;
+bool metadata_count_query(const Select& query);
+PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context);
+
+RelationPtr derived(std::string name, Select query, const Scope& scope, QueryContext& context) {
+    auto relation = std::make_shared<Relation>();
+    relation->name = std::move(name);
+    relation->definition =
+        std::make_shared<PreparedSelect>(prepare(std::move(query), scope, context));
+    relation->columns = relation->definition->columns;
+    return relation;
+}
+
+RelationPtr resolve(Source& source, const Scope& scope, QueryContext& context) {
+    if (source.query)
+        return derived(source.alias, std::move(*source.query), scope, context);
+    if (const auto local = scope.find(source.table); local != scope.end())
+        return local->second;
+    if (const auto physical = context.physical_tables.find(source.table);
+        physical != context.physical_tables.end())
+        return physical->second;
+    auto relation = std::make_shared<Relation>();
+    relation->name = source.table;
+    relation->scan = context.catalog.open_scan(source.table);
+    for (const auto& column : relation->scan->schema().columns()) {
+        relation->columns.push_back({column.name, column.type});
+    }
+    context.physical_tables.emplace(source.table, relation);
+    return relation;
+}
+
+void add_source(Plan& plan, Source& source, const Scope& scope, QueryContext& context) {
+    const auto& alias = source.alias.empty() ? source.table : source.alias;
     for (const auto& field : plan.fields) {
         if (field.qualifier == alias) {
-            invalid("duplicate source alias '" + std::string(alias) + "'");
+            invalid("duplicate source alias '" + alias + "'");
         }
     }
-    const auto [it, inserted] = snapshots.try_emplace(source.table);
-    if (inserted)
-        it->second = catalog.load(source.table);
-    add_fields(plan.fields, *it->second, alias, plan.tables.size());
-    plan.tables.push_back(it->second);
+    auto relation = resolve(source, scope, context);
+    const auto index = plan.sources.size();
+    for (std::size_t column = 0; column < relation->columns.size(); ++column) {
+        const auto& definition = relation->columns[column];
+        plan.fields.push_back({definition.name, alias, index, column, definition.type});
+    }
+    plan.sources.push_back(std::move(relation));
 }
 
-Expr wildcard_field(const Field& field, std::size_t offset) {
+Expr wildcard_field(const Field& field, std::size_t slot, std::size_t offset) {
     Expr expression;
-    expression.kind = ExprKind::column;
+    expression.kind = ExprKind::column_slot;
     expression.offset = offset;
     expression.text = field.name;
     expression.qualifier = field.qualifier;
+    expression.slot = slot;
+    expression.type = field.type;
     return expression;
 }
 
@@ -83,9 +157,10 @@ void bind_projections(Select& query, Plan& plan) {
         if (!projection.alias.empty())
             invalid("a wildcard cannot have an output alias");
         const auto start = expanded.size();
-        for (const auto& field : plan.fields) {
+        for (std::size_t slot = 0; slot < plan.fields.size(); ++slot) {
+            const auto& field = plan.fields[slot];
             if (expr.qualifier.empty() || expr.qualifier == field.qualifier) {
-                expanded.push_back({wildcard_field(field, expr.offset), {}});
+                expanded.push_back({wildcard_field(field, slot, expr.offset), {}});
             }
         }
         if (expanded.size() == start)
@@ -93,7 +168,9 @@ void bind_projections(Select& query, Plan& plan) {
     }
     query.projections = std::move(expanded);
     for (auto& projection : query.projections) {
-        bind_expression(projection.expression, plan.fields, &plan.aggregates);
+        if (projection.expression.kind != ExprKind::column_slot) {
+            bind_expression(projection.expression, plan.fields, &plan.aggregates);
+        }
         projection.alias = projection_name(projection);
     }
 }
@@ -139,14 +216,13 @@ void bind_order(Select& query, Plan& plan) {
     }
 }
 
-Plan bind_select(Select& query, const Catalog& catalog) {
+Plan bind_select(Select& query, const Scope& scope, QueryContext& context) {
     Plan plan;
-    std::unordered_map<std::string_view, TablePtr> snapshots;
     if (query.from)
-        add_source(plan, *query.from, catalog, snapshots);
+        add_source(plan, *query.from, scope, context);
     for (auto& join : query.joins) {
-        const auto right = plan.tables.size();
-        add_source(plan, join.source, catalog, snapshots);
+        const auto right = plan.sources.size();
+        add_source(plan, join.source, scope, context);
         bind_expression(join.on, plan.fields);
         require_boolean(join.on);
 
@@ -191,29 +267,131 @@ Plan bind_select(Select& query, const Catalog& catalog) {
     return plan;
 }
 
-QueryResult describe_plan(const Select& query, const Plan& plan) {
-    QueryResult result;
-    result.columns.push_back({"plan", DataType::string});
-    const auto append = [&](std::string step) { result.rows.push_back({std::move(step)}); };
-    if (query.from)
-        append("Column scan " + query.from->table + " (" +
-               std::to_string(plan.tables.front()->row_count()) + " rows)");
-    else
+void mark_fields(const Expr& expr, std::vector<bool>& required) {
+    if (expr.kind == ExprKind::column_slot)
+        required[expr.slot] = true;
+    for (const auto& child : expr.args)
+        mark_fields(child, required);
+}
+
+void mark_fields(const Select& query, Plan& plan) {
+    plan.required.resize(plan.fields.size(), false);
+    const auto mark = [&](const Expr& expression) { mark_fields(expression, plan.required); };
+    if (query.where)
+        mark(*query.where);
+    if (query.having)
+        mark(*query.having);
+    for (const auto& join : query.joins)
+        mark(join.on);
+    for (const auto& group : query.group_by)
+        mark(group);
+    for (const auto& projection : query.projections)
+        mark(projection.expression);
+    for (const auto& sort : query.order_by) {
+        if (!sort.projection)
+            mark(sort.expression);
+    }
+    for (const auto& aggregate : plan.aggregates) {
+        if (aggregate.input)
+            mark(*aggregate.input);
+    }
+}
+
+PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context) {
+    auto scope = inherited;
+    std::unordered_set<std::string> names;
+    for (auto& common : query.common_tables) {
+        if (!names.insert(common.name).second)
+            invalid("duplicate common table '" + common.name + "'");
+        auto relation = derived(common.name, std::move(*common.query), scope, context);
+        if (!common.columns.empty()) {
+            if (common.columns.size() != relation->columns.size()) {
+                invalid("column list width does not match common table '" + common.name + "'");
+            }
+            std::unordered_set<std::string> aliases;
+            for (std::size_t index = 0; index < common.columns.size(); ++index) {
+                if (!aliases.insert(common.columns[index]).second) {
+                    invalid("duplicate common table column '" + common.columns[index] + "'");
+                }
+                relation->columns[index].name = std::move(common.columns[index]);
+            }
+        }
+        scope.insert_or_assign(common.name, std::move(relation));
+    }
+    query.common_tables.clear();
+
+    // Bind against headers first. A physical column is decoded only when execution needs it.
+    const auto count_candidate = metadata_count_query(query);
+    auto plan = bind_select(query, scope, context);
+    mark_fields(query, plan);
+    const auto metadata_count = count_candidate && plan.sources.front()->scan != nullptr;
+    std::vector<ResultColumn> columns;
+    for (const auto& projection : query.projections) {
+        columns.push_back({projection.alias, projection.expression.type});
+    }
+    std::size_t depth = 1;
+    for (const auto& source : plan.sources) {
+        if (source->definition)
+            depth = std::max(depth, source->definition->depth + 1);
+    }
+    if (depth > 48)
+        invalid("query depends on too many nested relations");
+    return {std::move(query), std::move(plan), std::move(columns), metadata_count, depth};
+}
+
+std::string source_summary(const Plan& plan, std::size_t index) {
+    const auto& source = *plan.sources[index];
+    if (!source.scan)
+        return source.name + " (materialized query)";
+    std::size_t selected = 0;
+    for (std::size_t slot = 0; slot < plan.fields.size(); ++slot) {
+        if (plan.fields[slot].source == index && plan.required[slot])
+            ++selected;
+    }
+    auto summary = source.name + " (" + std::to_string(source.scan->row_count()) + " rows, " +
+                   std::to_string(selected) + "/" + std::to_string(source.columns.size()) +
+                   " columns";
+    if (source.scan->on_disk() && !source.scan->projected_disk_reads() && selected > 0) {
+        summary += ", legacy full payload read";
+    }
+    return summary + ")";
+}
+
+void describe_plan(const PreparedSelect& prepared, std::vector<std::vector<Value>>& rows,
+                   std::unordered_set<const Relation*>& described, const std::string& indent) {
+    const auto& query = prepared.query;
+    const auto& plan = prepared.plan;
+    const auto append = [&](const std::string& step) { rows.push_back({indent + step}); };
+    for (const auto& source : plan.sources) {
+        if (source->definition && described.insert(source.get()).second) {
+            append("Materialize " + source->name);
+            describe_plan(*source->definition, rows, described, indent + "  ");
+        }
+    }
+    if (prepared.metadata_count) {
+        append("Count rows from table metadata");
+    } else if (query.from) {
+        append("Column scan " + source_summary(plan, 0));
+    } else {
         append("Single constant row");
+    }
     for (std::size_t index = 0; index < query.joins.size(); ++index) {
         const auto& join = query.joins[index];
         append(std::string(join.left ? "Left " : "Inner ") +
-               (plan.joins[index].slots ? "hash join " : "nested-loop join ") + join.source.table);
+               (plan.joins[index].slots ? "hash join " : "nested-loop join ") +
+               source_summary(plan, index + 1));
     }
     if (query.where)
         append("Filter");
-    if (!query.group_by.empty())
-        append("Hash aggregate");
-    else if (!plan.aggregates.empty())
-        append("Global aggregate");
-    if (query.having)
-        append("Having filter");
-    append("Project " + std::to_string(query.projections.size()) + " columns");
+    if (!prepared.metadata_count) {
+        if (!query.group_by.empty())
+            append("Hash aggregate");
+        else if (!plan.aggregates.empty())
+            append("Global aggregate");
+        if (query.having)
+            append("Having filter");
+        append("Project " + std::to_string(query.projections.size()) + " columns");
+    }
     if (query.distinct)
         append("Distinct");
     if (!query.order_by.empty())
@@ -222,24 +400,23 @@ QueryResult describe_plan(const Select& query, const Plan& plan) {
         append("Offset " + std::to_string(query.offset));
     if (query.limit)
         append("Limit " + std::to_string(*query.limit));
-    return result;
 }
 
 class Scanner {
   public:
-    Scanner(Plan& plan, const Select& query, QueryMetrics& metrics)
-        : plan_(plan), query_(query), metrics_(metrics),
-          positions_(plan.tables.size(), missing_row) {}
+    Scanner(Plan& plan, const Select& query, QueryContext& context)
+        : plan_(plan), query_(query), context_(context),
+          positions_(plan.sources.size(), missing_row) {}
 
     template <typename Consumer> void run(Consumer&& consume) {
         build_indexes();
         const Row row{plan_.fields, positions_, {}, {}};
-        if (plan_.tables.empty()) {
+        if (plan_.sources.empty()) {
             visit(0, row, consume);
             return;
         }
-        for (std::size_t index = 0; index < plan_.tables[0]->row_count(); ++index) {
-            ++metrics_.rows_scanned;
+        for (std::size_t index = 0; index < plan_.sources[0]->row_count(); ++index) {
+            context_.visit_rows(1);
             positions_[0] = index;
             if (!visit(1, row, consume))
                 break;
@@ -251,19 +428,20 @@ class Scanner {
         for (auto& join : plan_.joins) {
             if (!join.slots)
                 continue;
-            const auto& column = *plan_.fields[join.slots->second].column;
-            for (std::size_t index = 0; index < column.size(); ++index) {
-                auto key = column.value_at(index);
+            const auto& field = plan_.fields[join.slots->second];
+            const auto rows = plan_.sources[field.source]->row_count();
+            context_.visit_rows(rows);
+            for (std::size_t index = 0; index < rows; ++index) {
+                auto key = field.read(index);
                 if (!stratum::is_null(key)) {
                     join.index[std::move(key)].push_back(index);
                 }
             }
-            metrics_.rows_scanned += column.size();
         }
     }
 
     template <typename Consumer> bool visit(std::size_t source, const Row& row, Consumer& consume) {
-        if (source == plan_.tables.size()) {
+        if (source == plan_.sources.size()) {
             return query_.where && !matches(*query_.where, row) ? true : consume(row);
         }
         const auto& join = query_.joins[source - 1];
@@ -276,7 +454,7 @@ class Scanner {
                 if (found != plan.index.end()) {
                     seen = true;
                     for (const auto index : found->second) {
-                        ++metrics_.rows_scanned;
+                        context_.visit_rows(1);
                         positions_[source] = index;
                         if (!visit(source + 1, row, consume))
                             return false;
@@ -284,8 +462,8 @@ class Scanner {
                 }
             }
         } else {
-            for (std::size_t index = 0; index < plan_.tables[source]->row_count(); ++index) {
-                ++metrics_.rows_scanned;
+            for (std::size_t index = 0; index < plan_.sources[source]->row_count(); ++index) {
+                context_.visit_rows(1);
                 positions_[source] = index;
                 if (matches(join.on, row)) {
                     seen = true;
@@ -303,7 +481,7 @@ class Scanner {
 
     Plan& plan_;
     const Select& query_;
-    QueryMetrics& metrics_;
+    QueryContext& context_;
     std::vector<std::size_t> positions_;
 };
 
@@ -562,30 +740,59 @@ bool metadata_count_query(const Select& query) {
            expr.args[0].qualifier.empty();
 }
 
-QueryResult metadata_count(const Select& query, const Catalog& catalog,
-                           const QueryOptions& options) {
-    const auto rows = catalog.summarize(query.from->table).rows;
-    QueryResult result;
-    if (query.explain) {
-        result.columns.push_back({"plan", DataType::string});
-        if (options.max_rows == 0)
-            result.truncated = true;
+QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
+                       const QueryOptions& options);
+
+void load_fields(Plan& plan, QueryContext& context) {
+    for (auto& relation : plan.sources) {
+        if (relation->definition && !relation->materialized) {
+            relation->materialized.emplace(run_select(*relation->definition, context, {}));
+        }
+    }
+    for (std::size_t index = 0; index < plan.fields.size(); ++index) {
+        if (!plan.required[index])
+            continue;
+        auto& field = plan.fields[index];
+        const auto& relation = *plan.sources[field.source];
+        if (relation.scan)
+            field.column = &relation.scan->column(field.index);
         else
-            result.rows.push_back({std::string{"Count rows from table metadata"}});
+            field.materialized = &relation.materialized->rows;
+    }
+}
+
+QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
+                       const QueryOptions& options) {
+    auto& query = prepared.query;
+    auto& plan = prepared.plan;
+    QueryResult result;
+    result.columns = prepared.columns;
+    if (prepared.metadata_count) {
+        if (query.offset != 0 || query.limit == 0)
+            return result;
+        if (options.max_rows == 0) {
+            result.truncated = true;
+            return result;
+        }
+        const auto rows = plan.sources.front()->row_count();
+        if (rows > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw Error(ErrorCode::arithmetic, "COUNT result exceeds INT64 range");
+        }
+        result.rows.push_back({static_cast<std::int64_t>(rows)});
         return result;
     }
-    const auto& alias = query.projections.front().alias;
-    result.columns.push_back({alias.empty() ? "count" : alias, DataType::int64});
-    if (query.offset != 0 || query.limit == 0)
+
+    Results results(query, options, result);
+    if (results.immediately_empty())
         return result;
-    if (options.max_rows == 0) {
-        result.truncated = true;
-        return result;
+    load_fields(plan, context);
+    Scanner scanner(plan, query, context);
+    if (!plan.aggregates.empty() || !query.group_by.empty()) {
+        aggregate_rows(query, plan, scanner, results);
+    } else {
+        scanner.run([&](const Row& row) { return results.add(row); });
     }
-    if (rows > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        throw Error(ErrorCode::arithmetic, "COUNT result exceeds INT64 range");
-    }
-    result.rows.push_back({static_cast<std::int64_t>(rows)});
+    results.finish();
     return result;
 }
 
@@ -595,38 +802,32 @@ void add_fields(std::vector<Field>& fields, const Table& table, std::string_view
                 std::size_t source) {
     const auto columns = table.schema().columns();
     for (std::size_t index = 0; index < columns.size(); ++index) {
-        fields.push_back({columns[index].name, qualifier, source, &table.column(index)});
+        fields.push_back({columns[index].name, std::string(qualifier), source, index,
+                          columns[index].type, &table.column(index)});
     }
 }
 
 QueryResult execute_select(Select query, const Catalog& catalog, const QueryOptions& options) {
-    if (metadata_count_query(query))
-        return metadata_count(query, catalog, options);
-    auto plan = bind_select(query, catalog);
-    if (query.explain) {
-        auto result = describe_plan(query, plan);
+    QueryContext context{catalog, options.max_scan_rows, {}, {}};
+    auto prepared = prepare(std::move(query), {}, context);
+    QueryResult result;
+    if (prepared.query.explain) {
+        result.columns.push_back({"plan", DataType::string});
+        std::unordered_set<const Relation*> described;
+        describe_plan(prepared, result.rows, described, "");
         if (options.max_rows && result.rows.size() > *options.max_rows) {
             result.rows.resize(*options.max_rows);
             result.truncated = true;
         }
-        return result;
-    }
-
-    QueryResult result;
-    for (const auto& projection : query.projections) {
-        result.columns.push_back({projection.alias, projection.expression.type});
-    }
-    Results results(query, options, result);
-    if (results.immediately_empty())
-        return result;
-
-    Scanner scanner(plan, query, result.metrics);
-    if (!plan.aggregates.empty() || !query.group_by.empty()) {
-        aggregate_rows(query, plan, scanner, results);
     } else {
-        scanner.run([&](const Row& row) { return results.add(row); });
+        result = run_select(prepared, context, options);
     }
-    results.finish();
+    for (const auto& [name, relation] : context.physical_tables) {
+        const auto bytes = relation->scan->bytes_read();
+        auto& total = context.metrics.storage_bytes_read;
+        total += std::min(bytes, std::numeric_limits<std::uint64_t>::max() - total);
+    }
+    result.metrics = context.metrics;
     return result;
 }
 

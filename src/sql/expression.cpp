@@ -581,7 +581,7 @@ void bind_expression(Expr& expr, std::span<const Field> fields,
         return;
     case ExprKind::column:
         expr.slot = column_slot(expr, fields);
-        expr.type = fields[expr.slot].column->type();
+        expr.type = fields[expr.slot].type;
         expr.kind = ExprKind::column_slot;
         return;
     case ExprKind::star:
@@ -649,10 +649,16 @@ void bind_grouped(Expr& expr, std::span<const Expr> grouping) {
         bind_grouped(child, grouping);
 }
 
+Value Field::read(std::size_t row) const {
+    if (row == missing_row)
+        return {};
+    return column ? column->value_at(row) : (*materialized)[row][index];
+}
+
 Value Row::read(std::size_t slot) const {
     const auto& field = fields[slot];
     const auto index = positions[field.source];
-    return index == missing_row ? Value{} : field.column->value_at(index);
+    return field.read(index);
 }
 
 Value evaluate(const Expr& expr, const Row& row) {

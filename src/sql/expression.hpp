@@ -10,10 +10,15 @@
 namespace stratum::detail {
 
 struct Field {
-    std::string_view name;
-    std::string_view qualifier;
+    std::string name;
+    std::string qualifier;
     std::size_t source;
-    const Column* column;
+    std::size_t index;
+    std::optional<DataType> type;
+    const Column* column = nullptr;
+    const std::vector<std::vector<Value>>* materialized = nullptr;
+
+    [[nodiscard]] Value read(std::size_t row) const;
 };
 
 struct Aggregate {

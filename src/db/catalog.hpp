@@ -24,6 +24,24 @@ class WriteLock {
     std::filesystem::path path_;
 };
 
+class TableScan {
+  public:
+    explicit TableScan(std::shared_ptr<const Table> memory);
+    TableScan(std::string_view name, const std::filesystem::path& path);
+
+    [[nodiscard]] const Schema& schema() const;
+    [[nodiscard]] std::size_t row_count() const;
+    [[nodiscard]] const Column& column(std::size_t index) const;
+    [[nodiscard]] std::uint64_t bytes_read() const;
+    [[nodiscard]] bool projected_disk_reads() const;
+    [[nodiscard]] bool on_disk() const;
+
+  private:
+    std::shared_ptr<const Table> memory_;
+    std::unique_ptr<TableSnapshot> snapshot_;
+    std::string name_;
+};
+
 class Catalog {
   public:
     Catalog() = default;
@@ -31,7 +49,7 @@ class Catalog {
 
     [[nodiscard]] WriteLock lock_writer() const { return WriteLock(directory_); }
     [[nodiscard]] std::shared_ptr<const Table> load(std::string_view name) const;
-    [[nodiscard]] TableSummary summarize(std::string_view name) const;
+    [[nodiscard]] std::shared_ptr<TableScan> open_scan(std::string_view name) const;
     [[nodiscard]] bool contains(std::string_view name) const;
     [[nodiscard]] std::vector<std::string> names() const;
 

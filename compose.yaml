@@ -1,0 +1,41 @@
+services:
+  workbench:
+    build: .
+    image: "${STRATUM_IMAGE:-stratum:local}"
+    init: true
+    command:
+      - python3
+      - /opt/stratum/workbench/server.py
+      - --container
+      - --db
+      - /data/database
+      - --port
+      - "${STRATUM_PORT:-8675}"
+      - --max-concurrent
+      - "${STRATUM_MAX_CONCURRENT:-2}"
+      - --query-scan-limit
+      - "${STRATUM_SCAN_LIMIT:-10000000}"
+    ports:
+      - "127.0.0.1:${STRATUM_PORT:-8675}:${STRATUM_PORT:-8675}"
+    volumes:
+      - stratum-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: "${STRATUM_CPUS:-2}"
+    mem_limit: "${STRATUM_MEMORY:-1g}"
+    pids_limit: 96
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${STRATUM_PORT:-8675}/api/status', timeout=2).close()"
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  stratum-data:

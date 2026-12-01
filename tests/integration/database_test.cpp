@@ -281,5 +281,143 @@ TEST(Database, ImportsTypesConservativelyAndRequiresExplicitReplacement) {
     expect_error([&] { (void)database.import_csv("../escape", input); }, ErrorCode::sql_semantic);
 }
 
+TEST(Database, ResolvesAndReusesStatementLocalRelations) {
+    Database database;
+    populate(database);
+    const auto joined = database.execute("WITH q(n) AS (SELECT id FROM items WHERE id<3) "
+                                         "SELECT a.n, b.n FROM q a JOIN q b ON a.n=b.n ORDER BY 1");
+    EXPECT_EQ(joined.rows, (Rows{{integer(1), integer(1)}, {integer(2), integer(2)}}));
+    // Five source visits, then two index entries, two left rows, and two probes.
+    EXPECT_EQ(joined.metrics.rows_scanned, 11U);
+    EXPECT_EQ(database
+                  .execute("WITH stage AS (SELECT price FROM items WHERE id=2), "
+                           "twice AS (SELECT price * 2 AS total FROM stage) "
+                           "SELECT v.total FROM (SELECT * FROM twice) AS v")
+                  .rows,
+              (Rows{{40.0}}));
+    EXPECT_EQ(
+        database.execute("WITH items AS (SELECT id FROM items WHERE id=3) SELECT id FROM items")
+            .rows,
+        (Rows{{integer(3)}}));
+    EXPECT_EQ(database.execute("WITH unused AS (SELECT 1/0 AS error) SELECT 41 AS answer").rows,
+              (Rows{{integer(41)}}));
+    EXPECT_EQ(database.execute("SELECT a.* FROM (SELECT 1 AS x, 2 AS x) a").rows,
+              (Rows{{integer(1), integer(2)}}));
+    expect_error([&] { (void)database.execute("SELECT x FROM (SELECT 1 AS x, 2 AS x) a"); },
+                 ErrorCode::sql_semantic, "ambiguous");
+    expect_error([&] { (void)database.execute("SELECT * FROM (SELECT 1)"); }, ErrorCode::sql_syntax,
+                 "requires an alias");
+    expect_error([&] { (void)database.execute("WITH RECURSIVE q AS (SELECT 1) SELECT * FROM q"); },
+                 ErrorCode::sql_syntax, "RECURSIVE");
+    expect_error([&] { (void)database.execute("WITH q(x,y) AS (SELECT 1) SELECT * FROM q"); },
+                 ErrorCode::sql_semantic, "column list width");
+    EXPECT_EQ(database.execute("SHOW TABLES").rows, (Rows{{text("items")}}));
+}
+
+TEST(Database, LimitsScansAcrossStatementsAndKeepsChangesAtomic) {
+    Database database;
+    populate(database);
+    const QueryOptions budget{.max_scan_rows = 5};
+    EXPECT_EQ(database.execute("SELECT id FROM items ORDER BY id", budget).rows.size(), 5U);
+    expect_error(
+        [&] {
+            (void)database.execute("WITH q AS (SELECT id FROM items) SELECT id FROM q", budget);
+        },
+        ErrorCode::resource_limit, "row scan limit");
+    expect_error(
+        [&] {
+            (void)database.execute(
+                "CREATE TABLE out AS WITH q AS (SELECT * FROM items) SELECT * FROM q", budget);
+        },
+        ErrorCode::resource_limit);
+    EXPECT_EQ(database.execute("SHOW TABLES").rows, (Rows{{text("items")}}));
+    (void)database.execute(
+        "CREATE TABLE chosen AS WITH q AS (SELECT id FROM items LIMIT 2) SELECT * FROM q");
+    EXPECT_EQ(
+        database
+            .execute(
+                "INSERT INTO chosen WITH q AS (SELECT id FROM items WHERE id=3) SELECT * FROM q",
+                {.max_rows = 0})
+            .affected_rows,
+        1U);
+    expect_error([&] { (void)database.execute("UPDATE chosen SET id=0", {.max_scan_rows = 2}); },
+                 ErrorCode::resource_limit);
+    EXPECT_EQ(database.execute("SELECT id FROM chosen ORDER BY id").rows,
+              (Rows{{integer(1)}, {integer(2)}, {integer(3)}}));
+}
+
+TEST(Database, ReadsOnlyNeededPayloadsAndExplainsWithoutPayload) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto input = temp.path() / "wide.csv";
+    {
+        std::ofstream csv(input);
+        csv << "id,payload,amount\n";
+        const std::string payload(8192, 'x');
+        for (int index = 0; index < 32; ++index) {
+            csv << index << ',' << payload << ',' << index * 2 << '\n';
+        }
+    }
+    Database database(path);
+    ASSERT_EQ(database.import_csv("wide", input), 32U);
+    const auto count = database.execute("SELECT COUNT(*) FROM wide");
+    const auto filtered = database.execute("SELECT SUM(amount) FROM wide WHERE id>=29");
+    const auto full = database.execute("SELECT * FROM wide LIMIT 1");
+    EXPECT_EQ(filtered.rows, (Rows{{integer(180)}}));
+    EXPECT_EQ(filtered.metrics.storage_bytes_read - count.metrics.storage_bytes_read,
+              32U * 8U * 2U);
+    EXPECT_EQ(full.metrics.storage_bytes_read, std::filesystem::file_size(path / "wide.stbl"));
+    EXPECT_LT(filtered.metrics.storage_bytes_read, full.metrics.storage_bytes_read / 100);
+    const auto plan =
+        database.execute("EXPLAIN WITH q AS (SELECT amount/0 AS n FROM wide) SELECT n FROM q");
+    ASSERT_GE(plan.rows.size(), 2U);
+    EXPECT_EQ(plan.rows[0][0], text("Materialize q"));
+    EXPECT_NE(std::get<std::string>(plan.rows[1][0]).find("1/3 columns"), std::string::npos);
+    EXPECT_EQ(plan.metrics.rows_scanned, 0U);
+    EXPECT_EQ(plan.metrics.storage_bytes_read, count.metrics.storage_bytes_read);
+}
+
+TEST(Database, ReadsVersionOneSnapshotsAndRewritesThemOnMutation) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    Database database(path);
+    const auto file = path / "legacy.stbl";
+    {
+        std::ofstream output(file, std::ios::binary);
+        const auto integer_le = [&](std::uint64_t number) {
+            for (int byte = 0; byte < 8; ++byte) {
+                output.put(static_cast<char>(number & 0xFF));
+                number >>= 8;
+            }
+        };
+        const auto string_le = [&](std::string_view value) {
+            integer_le(value.size());
+            output << value;
+        };
+        output << "STRATUM";
+        output.put(1);
+        integer_le(1); // rows
+        integer_le(2); // columns
+        string_le("text");
+        output.put(3); // text
+        output.put(1); // nullable
+        string_le("id");
+        output.put(0); // int64
+        output.put(1);
+        string_le("legacy row");
+        integer_le(42);
+    }
+    const auto old_query = database.execute("SELECT id FROM legacy");
+    EXPECT_EQ(old_query.rows, (Rows{{integer(42)}}));
+    EXPECT_EQ(old_query.metrics.storage_bytes_read, std::filesystem::file_size(file));
+    EXPECT_EQ(database.execute("UPDATE legacy SET id=id+1").affected_rows, 1U);
+    EXPECT_EQ(database.execute("SELECT id FROM legacy").rows, (Rows{{integer(43)}}));
+    std::ifstream new_file(file, std::ios::binary);
+    new_file.seekg(7);
+    EXPECT_EQ(new_file.get(), 2);
+    EXPECT_LT(database.execute("SELECT id FROM legacy").metrics.storage_bytes_read,
+              std::filesystem::file_size(file));
+}
+
 } // namespace
 } // namespace stratum

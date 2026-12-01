@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-01
 
 - Restyled the local workbench with notebook execution prompts, compact query tabs, and a light catalog. Added table filtering and Shift+Enter execution.
+- Added non-recursive CTEs with shared materialization, and aliased derived tables in `FROM` and `JOIN`.
+- Added indexed table snapshots that load only the columns a query uses. The engine can still read version 1 snapshots.
+- Added a row-scan budget for SQL statements, an engine concurrency limit in the workbench, and logical storage-read metrics in query results.
+- Added a pinned container build and a local Compose profile with persistent storage, memory and CPU limits, and a Linux smoke test.
+- Added a deterministic benchmark for comparing projected reads on indexed and legacy snapshots.
 
 ## 0.2.0 — 2026-12-01
 

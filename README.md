@@ -6,6 +6,16 @@ Stratum is an embedded analytical database and local SQL workbench. It imports C
 
 ## Start with the workbench
 
+From the repository root, Docker Compose starts the workbench and keeps tables in a named volume.
+
+```sh
+docker compose up --build -d
+```
+
+Open [Stratum Workbench](http://127.0.0.1:8675) and use **Import CSV** to load `datasets/transactions.csv` or your own file. The [container guide](docs/container.md) covers storage, resource settings, and verification.
+
+### Build and run locally
+
 Install CMake 3.24+, Ninja, and a C++20 toolchain. Workbench users also need Python 3.9+.
 
 ```sh
@@ -32,15 +42,17 @@ Use the same database directory to reopen tables in another session. Add `--json
 
 Install with `cmake --install build/release --prefix "$PWD/build/install"`. C++ applications can use `find_package(Stratum CONFIG REQUIRED)` and link `stratum::engine`. See [getting started](docs/getting-started.md) for the embedding API and all launch options.
 
-## What v0.2.0 supports
+## What v0.3.0 supports
 
 - Persistent local or in-memory databases with `INT64`, `DOUBLE`, `BOOLEAN`, `TEXT`, and SQL `NULL`.
 - CSV import with full-column type inference, an explicit schema, or lossless text mode.
 - SQL filters, expressions, joins, grouping, aggregate functions, ordering, limits, and query plans.
+- Non-recursive common table expressions and derived tables in `FROM` and `JOIN`.
 - `CREATE TABLE`, `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `SHOW TABLES`, and `DESCRIBE`.
-- Typed column buffers, hash joins on simple equality keys, bounded ordering with a result limit, and metadata-only counts.
+- Indexed snapshots that read only the columns a query needs, metadata-only counts, equality hash joins, and bounded ordering.
+- Optional row-scan budgets and per-query reporting for logical bytes read from storage.
 
-The [SQL reference](docs/sql-support.md) defines the implemented dialect. Tables and working sets must fit in memory. Multi-statement transactions, secondary indexes, parallel execution, and disk spilling are listed in the [roadmap](docs/roadmap.md).
+The [SQL reference](docs/sql-support.md) defines the implemented dialect. Queries load referenced columns and intermediate results into memory. Imports and most writes still materialize the full table. Multi-statement transactions, secondary indexes, parallel execution, and disk spilling are listed in the [roadmap](docs/roadmap.md).
 
 ## Build and verify
 

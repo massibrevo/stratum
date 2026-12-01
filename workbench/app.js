@@ -25,7 +25,7 @@ const examples = {
 };
 
 const keywords = new Set(
-  "select from where as group by having order limit offset asc desc nulls first last and or not in between like is cast distinct all join inner left outer on null true false count sum avg min max coalesce abs upper lower length case when then else end create table if exists insert into values update set delete drop show tables describe explain int64 integer double bool boolean text string".split(" ")
+  "select with from where as group by having order limit offset asc desc nulls first last and or not in between like is cast distinct all join inner left outer on null true false count sum avg min max coalesce abs upper lower length case when then else end create table if exists insert into values update set delete drop show tables describe explain int64 integer double bool boolean text string".split(" ")
 );
 const sqlTokens = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|\b[A-Za-z_][A-Za-z0-9_]*\b|\b\d+(?:\.\d+)?(?:e[+\-]?\d+)?\b/gi;
 
@@ -583,6 +583,15 @@ function paintResults() {
     `${result.truncated ? "First " : ""}${count} ${result.rows.length === 1 ? "row" : "rows"}`;
   $("elapsed").textContent = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(result.metrics.elapsedMs)} ms`;
   $("scanned").textContent = `${integerFormat.format(result.metrics.rowsScanned)} scanned`;
+  const bytes = result.metrics.storageBytesRead;
+  const storage = $("storage-read");
+  storage.hidden = !bytes;
+  if (bytes) {
+    const units = bytes < 1024 ? "B" : bytes < 1048576 ? "KiB" : "MiB";
+    const divisor = units === "B" ? 1 : units === "KiB" ? 1024 : 1048576;
+    storage.textContent = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes / divisor)} read`;
+    storage.title = `${integerFormat.format(bytes)} logical snapshot bytes read`;
+  }
   if (plan) {
     const list = element("ol", "plan-list");
     for (const [step] of plan.rows) list.append(element("li", "", step));

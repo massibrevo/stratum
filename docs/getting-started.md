@@ -29,7 +29,7 @@ build/release/stratum import orders datasets/transactions.csv --db stratum-data 
 
 A successful import creates one table. Replacing an existing table requires `--replace`. Save or back up a running database by closing writers before copying its entire directory. Any path passed to `--db` must be a Stratum database directory, a new directory, or an empty directory.
 
-`sql` reads one statement from standard input when no statement argument is given. Use `--max-rows N` to cap the result independently of SQL `LIMIT`. Use `--csv` to export query results as comma-separated values. With `--json`, columns include a static type when known, cells use JSON types, and INT64 cells use decimal strings to preserve their full precision in browser clients. The result also contains rows scanned, elapsed milliseconds, the affected row count for a mutation, and the truncation flag.
+`sql` reads one statement from standard input when no statement argument is given. Use `--max-rows N` to cap returned rows independently of SQL `LIMIT`, and `--max-scan-rows N` to cap row visits across the statement. Use `--csv` to export query results. With `--json`, columns include a static type when known, cells use JSON types, and INT64 cells use decimal strings to preserve their full precision in browser clients. JSON results also report elapsed time, rows scanned, logical snapshot bytes read by query operators, affected rows, and whether the result was truncated.
 
 ```sh
 printf '%s\n' 'SELECT COUNT(*) AS orders FROM orders;' | \
@@ -40,13 +40,15 @@ printf '%s\n' 'SELECT COUNT(*) AS orders FROM orders;' | \
 
 ## Open the workbench
 
+For an isolated setup with persistent storage, use the [Docker Compose profile](container.md).
+
 With Python 3.9 or newer, run:
 
 ```sh
 python3 workbench/server.py --db stratum-demo --demo --open
 ```
 
-`--demo` adds a 144-row synthetic sales table if missing. Omit it for your own data. `--open` opens the default browser. Alternatively, visit the printed loopback address. Use `--port 0` for an available port or `--binary` to select a different build.
+`--demo` adds a 144-row synthetic sales table if missing. Omit it for your own data. `--open` opens the default browser. Alternatively, visit the printed loopback address. Use `--port 0` for an available port or `--binary` to select a different build. The native workbench defaults to four concurrent engine processes. To reduce concurrency or bound query work, use `--max-concurrent N` and `--query-scan-limit N`.
 
 Use **Import CSV** to upload a headered file. The workbench suggests a table name. Filter the table list by name or expand a table to see its schema and preview its rows. Run an entire statement or the selected portion with **Run query**, Shift+Enter in the editor, Command+Enter, or Ctrl+Enter. The prompt shows the execution number for the current browser session. Press Escape then Tab to leave the editor by keyboard. **Explain** shows the execution plan for a SELECT. History and SQL drafts are scoped to this database in browser storage. The UI previews up to 1,000 result rows. Export from the CLI when you need more rows. Workbench uploads are limited to 32 MiB, and the CLI can import larger data that fits in memory.
 

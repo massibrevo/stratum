@@ -16,7 +16,7 @@ endfunction()
 set(transactions "${DATASET_DIR}/transactions.csv")
 set(schema "transaction_id:int64,country:string,amount:double,year:int64")
 set(header "transaction_id\tcountry\tamount\tyear\n")
-check_cli(0 "stratum 0.2.0\n" "" --version)
+check_cli(0 "stratum 0.3.0\n" "" --version)
 check_cli(0 "Rows: 4\nColumns: 4\ntransaction_id\tstring\ncountry\tstring\namount\tstring\nyear\tstring\n" ""
     inspect "${transactions}")
 check_cli(0 "Rows: 4\nColumns: 4\ntransaction_id\tint64\ncountry\tstring\namount\tdouble\nyear\tint64\n" ""

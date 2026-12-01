@@ -14,7 +14,8 @@
 namespace stratum::detail {
 namespace {
 
-constexpr std::array magic{'S', 'T', 'R', 'A', 'T', 'U', 'M', '\1'};
+constexpr std::array magic{'S', 'T', 'R', 'A', 'T', 'U', 'M'};
+constexpr std::uint8_t indexed_version = 2;
 constexpr std::size_t max_columns = 4096;
 constexpr std::size_t max_name_bytes = 65536;
 constexpr auto max_cell_bytes = 256U * 1024U * 1024U;
@@ -92,18 +93,19 @@ class Reader {
         if (size < 0 || !input_.seekg(0)) {
             throw Error(ErrorCode::database_io, "cannot determine table file size");
         }
-        remaining_ = static_cast<std::uint64_t>(size);
+        size_ = static_cast<std::uint64_t>(size);
+        end_ = size_;
     }
 
-    void expect(std::size_t count, std::size_t width = 1) const {
-        if (count > remaining_ / width) {
+    void expect(std::uint64_t count, std::size_t width = 1) const {
+        if (count > (end_ - position_) / width) {
             malformed("unexpected end of file or invalid size");
         }
     }
 
     void bytes(std::span<std::byte> data) {
         expect(data.size());
-        remaining_ -= data.size();
+        const auto size = data.size();
         while (!data.empty()) {
             const auto part = data.first(std::min(data.size(), io_chunk));
             if (!input_.read(reinterpret_cast<char*>(part.data()),
@@ -112,6 +114,8 @@ class Reader {
             }
             data = data.subspan(part.size());
         }
+        position_ += size;
+        bytes_read_ += size;
     }
 
     [[nodiscard]] std::uint8_t byte() {
@@ -146,12 +150,28 @@ class Reader {
         return value;
     }
 
-    [[nodiscard]] bool at_end() const noexcept { return remaining_ == 0; }
+    void range(std::uint64_t offset, std::uint64_t size) {
+        if (offset > size_ || size > size_ - offset)
+            malformed("column exceeds the file size");
+        if (offset != position_ && !input_.seekg(static_cast<std::streamoff>(offset))) {
+            malformed("could not seek to the column");
+        }
+        position_ = offset;
+        end_ = offset + size;
+    }
+
+    [[nodiscard]] bool at_end() const noexcept { return position_ == end_; }
+    [[nodiscard]] std::uint64_t position() const noexcept { return position_; }
+    [[nodiscard]] std::uint64_t file_size() const noexcept { return size_; }
+    [[nodiscard]] std::uint64_t bytes_read() const noexcept { return bytes_read_; }
 
   private:
     std::array<char, buffer_bytes> buffer_{};
     std::ifstream input_;
-    std::uint64_t remaining_ = 0;
+    std::uint64_t size_ = 0;
+    std::uint64_t position_ = 0;
+    std::uint64_t end_ = 0;
+    std::uint64_t bytes_read_ = 0;
 };
 
 constexpr std::array types{DataType::int64, DataType::double_precision, DataType::boolean,
@@ -212,27 +232,60 @@ template <ColumnValue T> void read_values(Reader& reader, std::vector<T>& data, 
     }
 }
 
+struct Block {
+    bool bitmap;
+    std::uint64_t size = 0;
+    std::uint64_t offset = 0;
+};
+
 struct Header {
     TableSummary table;
-    std::vector<std::uint8_t> bitmaps;
+    std::vector<Block> blocks;
+    bool indexed;
 };
+
+std::size_t bitmap_size(std::size_t rows) { return rows / 8 + (rows % 8 != 0); }
+
+std::size_t slot_width(DataType type) { return type == DataType::boolean ? 1 : 8; }
+
+std::uint64_t payload_size(const Column& column) {
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    auto size = static_cast<std::uint64_t>(column.validity().size());
+    const auto width = slot_width(column.type());
+    if (column.size() > (maximum - size) / width) {
+        throw Error(ErrorCode::constraint, "column payload is too large");
+    }
+    size += static_cast<std::uint64_t>(column.size()) * width;
+    if (column.type() == DataType::string) {
+        for (const auto& text : column.values<std::string>()) {
+            if (text.size() > max_cell_bytes || text.size() > maximum - size) {
+                throw Error(ErrorCode::constraint, "text exceeds the table format size limit");
+            }
+            size += text.size();
+        }
+    }
+    return size;
+}
 
 Header read_header(Reader& reader) {
     std::array<char, magic.size()> actual{};
     reader.bytes(std::as_writable_bytes(std::span(actual)));
-    if (actual != magic) {
+    const auto version = reader.byte();
+    if (actual != magic || (version != 1 && version != indexed_version)) {
         malformed("unrecognized table signature or version");
     }
+    const bool indexed = version == indexed_version;
     const auto rows = reader.count(std::numeric_limits<std::size_t>::max());
     const auto width = reader.count(max_columns);
     if (width == 0)
         malformed("missing columns");
 
     std::vector<ColumnDefinition> definitions;
-    std::vector<std::uint8_t> bitmaps;
+    std::vector<Block> blocks;
     definitions.reserve(width);
-    bitmaps.reserve(width);
+    blocks.reserve(width);
     std::size_t bytes_per_row = 0;
+    std::uint64_t indexed_bytes = 0;
     for (std::size_t index = 0; index < width; ++index) {
         auto name = reader.string(max_name_bytes);
         const auto type = reader.byte();
@@ -241,13 +294,63 @@ Header read_header(Reader& reader) {
             malformed("invalid column metadata");
         }
         const auto kind = types[type];
-        bytes_per_row += kind == DataType::boolean ? 1U : 8U;
+        const auto item_width = slot_width(kind);
+        bytes_per_row += item_width;
         definitions.push_back({std::move(name), kind, (flags & 1) != 0});
-        bitmaps.push_back(static_cast<std::uint8_t>((flags & 2) != 0));
+        Block block{(flags & 2) != 0};
+        if (indexed) {
+            block.size = reader.integer();
+            const auto bitmap_bytes = block.bitmap ? bitmap_size(rows) : 0;
+            if (block.size < bitmap_bytes || rows > (block.size - bitmap_bytes) / item_width ||
+                ((kind != DataType::string || rows == 0) &&
+                 block.size - bitmap_bytes != static_cast<std::uint64_t>(rows) * item_width)) {
+                malformed("invalid length for a column payload");
+            }
+            if (block.size > std::numeric_limits<std::uint64_t>::max() - indexed_bytes) {
+                malformed("column lengths overflow");
+            }
+            indexed_bytes += block.size;
+        }
+        blocks.push_back(block);
     }
-    reader.expect(rows, bytes_per_row);
+    if (indexed) {
+        // Count bounds against the original file before computing absolute offsets.
+        reader.expect(indexed_bytes);
+        auto offset = reader.position();
+        for (auto& block : blocks) {
+            block.offset = offset;
+            offset += block.size;
+        }
+        if (offset != reader.file_size())
+            malformed("trailing bytes");
+    } else {
+        reader.expect(rows, bytes_per_row);
+    }
     try {
-        return {{Schema(std::move(definitions)), rows}, std::move(bitmaps)};
+        return {{Schema(std::move(definitions)), rows}, std::move(blocks), indexed};
+    } catch (const Error& error) {
+        malformed(error.what());
+    }
+}
+
+Column read_column(Reader& reader, const Header& header, std::size_t index) {
+    const auto& block = header.blocks[index];
+    const auto rows = header.table.rows;
+    if (header.indexed)
+        reader.range(block.offset, block.size);
+    std::vector<std::uint8_t> bitmap;
+    if (block.bitmap) {
+        const auto size = bitmap_size(rows);
+        reader.expect(size);
+        bitmap.resize(size);
+        reader.bytes(std::as_writable_bytes(std::span(bitmap)));
+    }
+    auto data = empty_storage(header.table.schema.columns()[index].type);
+    std::visit([&](auto& values) { read_values(reader, values, rows); }, data);
+    if (header.indexed && !reader.at_end())
+        malformed("trailing bytes in column payload");
+    try {
+        return Column(std::move(data), std::move(bitmap));
     } catch (const Error& error) {
         malformed(error.what());
     }
@@ -261,6 +364,7 @@ void write_table(const std::filesystem::path& path, const Table& table) {
     }
     Writer writer(path);
     writer.bytes(std::as_bytes(std::span(magic)));
+    writer.byte(indexed_version);
     writer.integer(table.row_count());
     writer.integer(table.schema().size());
     const auto columns = table.schema().columns();
@@ -271,6 +375,7 @@ void write_table(const std::filesystem::path& path, const Table& table) {
         writer.byte(type_id(columns[index].type));
         writer.byte(static_cast<std::uint8_t>((columns[index].nullable ? 1U : 0U) |
                                               (bitmap.empty() ? 0U : 2U)));
+        writer.integer(payload_size(column));
     }
     for (std::size_t index = 0; index < columns.size(); ++index) {
         const auto& column = table.column(index);
@@ -293,38 +398,53 @@ void write_table(const std::filesystem::path& path, const Table& table) {
     writer.close();
 }
 
-TableSummary read_table_summary(const std::filesystem::path& path) {
-    Reader reader(path);
-    auto header = read_header(reader);
-    return std::move(header.table);
-}
+struct TableSnapshot::Impl {
+    explicit Impl(const std::filesystem::path& file)
+        : reader(file), header(read_header(reader)), columns(header.blocks.size()) {}
 
-Table read_table(const std::filesystem::path& path) {
-    Reader reader(path);
-    auto header = read_header(reader);
-    const auto rows = header.table.rows;
-    const auto definitions = header.table.schema.columns();
-    std::vector<Column> columns;
-    columns.reserve(definitions.size());
-    for (std::size_t index = 0; index < definitions.size(); ++index) {
-        std::vector<std::uint8_t> bitmap;
-        if (header.bitmaps[index] != 0) {
-            const auto size = rows / 8 + (rows % 8 != 0);
-            reader.expect(size);
-            bitmap.resize(size);
-            reader.bytes(std::as_writable_bytes(std::span(bitmap)));
-        }
-        auto data = empty_storage(definitions[index].type);
-        std::visit([&](auto& values) { read_values(reader, values, rows); }, data);
-        try {
-            columns.emplace_back(std::move(data), std::move(bitmap));
-        } catch (const Error& error) {
-            malformed(error.what());
+    Reader reader;
+    Header header;
+    std::vector<std::optional<Column>> columns;
+};
+
+TableSnapshot::TableSnapshot(const std::filesystem::path& path)
+    : impl_(std::make_unique<Impl>(path)) {}
+
+TableSnapshot::~TableSnapshot() = default;
+
+const TableSummary& TableSnapshot::summary() const { return impl_->header.table; }
+
+bool TableSnapshot::indexed() const { return impl_->header.indexed; }
+
+std::uint64_t TableSnapshot::bytes_read() const { return impl_->reader.bytes_read(); }
+
+const Column& TableSnapshot::column(std::size_t index) {
+    auto& column = impl_->columns.at(index);
+    if (!column) {
+        if (indexed()) {
+            column.emplace(read_column(impl_->reader, impl_->header, index));
+        } else {
+            // Version 1 has no offsets for variable-width payloads.
+            for (std::size_t current = 0; current < impl_->columns.size(); ++current) {
+                impl_->columns[current].emplace(read_column(impl_->reader, impl_->header, current));
+            }
+            if (!impl_->reader.at_end())
+                malformed("trailing bytes");
         }
     }
-    if (!reader.at_end())
-        malformed("trailing bytes");
-    return Table(std::move(header.table.schema), std::move(columns));
+    return *column;
 }
+
+Table TableSnapshot::materialize() && {
+    std::vector<Column> columns;
+    columns.reserve(summary().schema.size());
+    for (std::size_t index = 0; index < summary().schema.size(); ++index) {
+        (void)column(index);
+        columns.push_back(std::move(*impl_->columns[index]));
+    }
+    return Table(std::move(impl_->header.table.schema), std::move(columns));
+}
+
+Table read_table(const std::filesystem::path& path) { return TableSnapshot(path).materialize(); }
 
 } // namespace stratum::detail

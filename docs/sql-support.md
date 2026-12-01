@@ -5,9 +5,10 @@ Stratum accepts one statement at a time, with an optional trailing semicolon. SQ
 ## SELECT
 
 ```sql
+[WITH cte_name [(column, ...)] AS (select), ...]
 SELECT [DISTINCT] expression [AS alias], ...
-[FROM table [AS alias]
-    [INNER JOIN | LEFT [OUTER] JOIN] table [AS alias] ON predicate ...]
+[FROM source
+    [INNER JOIN | LEFT [OUTER] JOIN] source ON predicate ...]
 [WHERE predicate]
 [GROUP BY expression, ...]
 [HAVING predicate]
@@ -15,11 +16,30 @@ SELECT [DISTINCT] expression [AS alias], ...
 [LIMIT nonnegative_integer] [OFFSET nonnegative_integer];
 ```
 
+A source is a table or CTE name followed by an optional alias, or `(select) [AS] alias`.
+
 `*` and `alias.*` expand in schema order. Bare `JOIN` means inner join. A left join emits NULLs for an unmatched right side. Simple cross-source equality joins build a hash index on the right. Other join conditions use nested loops. Use qualified column names when more than one source contains the same name.
 
 `GROUP BY` takes expressions, and `HAVING` filters groups. Projection expressions must refer to group expressions, aggregates, or constants. `ORDER BY` can reference an output alias or a 1-based output column position. With `SELECT DISTINCT`, order keys must appear in the projection. Sort ties preserve traversal order. NULLs sort last by default in both directions. Use `ORDER BY` when the order is a requirement.
 
-`EXPLAIN SELECT ...` returns the physical execution steps without running relational operators. Binding may read data to resolve table schemas. A plain `COUNT(*)` from one table uses the table header and examines no rows.
+`EXPLAIN SELECT ...` and `EXPLAIN WITH ... SELECT ...` return the physical execution steps. Binding reads persistent schemas from headers, and EXPLAIN skips column payloads and relational operators. A plain `COUNT(*)` from a stored table uses the table header and examines zero rows.
+
+### Common table expressions and derived tables
+
+```sql
+WITH totals (country, revenue) AS (
+    SELECT country, SUM(amount) FROM orders GROUP BY country
+)
+SELECT country, revenue FROM totals WHERE revenue > 1000 ORDER BY revenue DESC;
+
+SELECT ranked.country, ranked.revenue
+FROM (
+    SELECT country, SUM(amount) AS revenue FROM orders GROUP BY country
+) AS ranked
+ORDER BY ranked.revenue DESC;
+```
+
+CTEs are local to the statement. A definition can refer to an earlier CTE in the same `WITH` block. CTE references take precedence over persistent tables with the same name. An explicit CTE column list must match its SELECT width. A referenced CTE is materialized in memory once per statement and shared across its uses. Derived tables also materialize in memory. A derived table requires an alias.
 
 ## Expressions and values
 
@@ -51,4 +71,6 @@ DROP TABLE IF EXISTS credited;
 
 Columns are nullable unless marked `NOT NULL`. Omitted INSERT columns receive NULL. Assignment accepts the declared type and permits INT64 to DOUBLE promotion. Other conversions require CAST. UPDATE assignments read the original row. CREATE TABLE AS SELECT takes names and types from the result. Add aliases for duplicate output names. A result column whose values are all NULL and whose type cannot be inferred becomes TEXT.
 
-Statements intentionally have a bounded grammar. CTEs, subqueries, set operators, window functions, dates, keys, secondary indexes, ALTER TABLE, and multi-statement transactions are future work. See the [storage and SQL notes](internals/database.md) for execution limits and persistence semantics.
+`CREATE TABLE ... AS WITH ... SELECT ...` and `INSERT INTO ... WITH ... SELECT ...` accept the same SELECT syntax. Use `--max-scan-rows N` to stop a statement when it exceeds its row-visit budget. This includes rows visited in nested SELECTs and join processing. Exceeding the budget leaves pending table changes uncommitted.
+
+Recursive CTEs, scalar and correlated subqueries, set operators, window functions, date types, secondary indexes, ALTER TABLE, and multi-statement transactions are future work. For execution limits and persistence semantics, see [database internals](internals/database.md).

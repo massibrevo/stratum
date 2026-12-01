@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Stratum VERSION 0.2.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
+project(Stratum VERSION 0.3.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
 
 option(STRATUM_BUILD_TESTS "Build GoogleTest and CLI integration tests" OFF)
 option(STRATUM_BUILD_BENCHMARKS "Build Google Benchmark workloads" OFF)

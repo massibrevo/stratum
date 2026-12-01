@@ -129,16 +129,43 @@ std::shared_ptr<const Table> Catalog::load(std::string_view name) const {
     }
 }
 
-TableSummary Catalog::summarize(std::string_view name) const {
-    if (directory_.empty()) {
-        const auto table = load(name);
-        return {table->schema(), table->row_count()};
+TableScan::TableScan(std::shared_ptr<const Table> memory) : memory_(std::move(memory)) {}
+
+TableScan::TableScan(std::string_view name, const std::filesystem::path& path)
+    : snapshot_(std::make_unique<TableSnapshot>(path)), name_(name) {}
+
+const Schema& TableScan::schema() const {
+    return memory_ ? memory_->schema() : snapshot_->summary().schema;
+}
+
+std::size_t TableScan::row_count() const {
+    return memory_ ? memory_->row_count() : snapshot_->summary().rows;
+}
+
+const Column& TableScan::column(std::size_t index) const {
+    if (memory_)
+        return memory_->column(index);
+    try {
+        return snapshot_->column(index);
+    } catch (const Error& error) {
+        throw Error(error.code(), "table '" + name_ + "': " + error.what());
     }
+}
+
+std::uint64_t TableScan::bytes_read() const { return snapshot_ ? snapshot_->bytes_read() : 0; }
+
+bool TableScan::projected_disk_reads() const { return snapshot_ && snapshot_->indexed(); }
+
+bool TableScan::on_disk() const { return static_cast<bool>(snapshot_); }
+
+std::shared_ptr<TableScan> Catalog::open_scan(std::string_view name) const {
     if (!contains(name)) {
         throw Error(ErrorCode::sql_semantic, "unknown table '" + std::string(name) + "'");
     }
+    if (directory_.empty())
+        return std::make_shared<TableScan>(tables_.find(name)->second);
     try {
-        return read_table_summary(table_path(name));
+        return std::make_shared<TableScan>(name, table_path(name));
     } catch (const Error& error) {
         throw Error(error.code(), "table '" + std::string(name) + "': " + error.what());
     }

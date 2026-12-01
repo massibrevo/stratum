@@ -26,7 +26,7 @@ constexpr std::size_t default_limit = 10;
 
 constexpr std::string_view usage = R"(Usage:
   stratum --version
-  stratum sql [--db PATH] [--json | --csv] [--max-rows N] [STATEMENT]
+  stratum sql [--db PATH] [--json | --csv] [--max-rows N] [--max-scan-rows N] [STATEMENT]
   stratum import TABLE FILE [--db PATH] [--schema NAME:TYPE,... | --text] [--replace]
   stratum inspect FILE [--schema NAME:TYPE,...]
   stratum preview FILE [--schema NAME:TYPE,...] [--limit N]
