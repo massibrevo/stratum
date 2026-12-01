@@ -29,7 +29,9 @@ def request(port, path, body=None, media="application/json"):
         payload = response.read()
         if response.status != 200:
             raise RuntimeError(f"{path} returned {response.status}: {payload.decode()}")
-        return json.loads(payload)
+        if response.headers.get_content_type() == "application/json":
+            return json.loads(payload)
+        return payload
     finally:
         connection.close()
 
@@ -68,6 +70,8 @@ def main():
             compose("build", "workbench")
         compose("up", "--detach", "--no-build", "workbench")
         print(f"Container reports Stratum {wait_for_workbench(port)['version']}", flush=True)
+        assert b'SQL editor' in request(port, "/")
+        assert b"storageBytesRead" in request(port, "/app.js")
 
         imported = request(port, "/api/import?table=sales",
                            b"id,amount,notes\n1,20,first\n2,30,second\n", "application/octet-stream")

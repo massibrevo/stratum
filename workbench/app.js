@@ -589,7 +589,7 @@ function paintResults() {
   if (bytes) {
     const units = bytes < 1024 ? "B" : bytes < 1048576 ? "KiB" : "MiB";
     const divisor = units === "B" ? 1 : units === "KiB" ? 1024 : 1048576;
-    storage.textContent = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes / divisor)} read`;
+    storage.textContent = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(bytes / divisor)} ${units} read`;
     storage.title = `${integerFormat.format(bytes)} logical snapshot bytes read`;
   }
   if (plan) {
