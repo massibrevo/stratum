@@ -16,6 +16,14 @@ enum class ErrorCode {
     invalid_csv,     ///< A header or record violated the CSV format.
     schema_mismatch, ///< An explicit schema did not match the CSV header.
     invalid_value,   ///< A data field could not be converted to its declared type.
+    null_value,      ///< A concrete element was requested at a NULL position.
+    sql_syntax,      ///< A statement did not match the SQL grammar.
+    sql_semantic,    ///< A statement referenced unavailable names or incompatible types.
+    constraint,      ///< A table constraint rejected a change.
+    arithmetic,      ///< Evaluation encountered overflow or division by zero.
+    database_io,     ///< A database directory or table file could not be accessed.
+    database_format, ///< A persisted file has an invalid or unsupported format.
+    database_busy,   ///< Another writer holds the database lock.
 };
 
 /** Expected errors reported by the library. what() contains human-readable context. */

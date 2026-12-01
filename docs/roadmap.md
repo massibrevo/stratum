@@ -1,17 +1,15 @@
 # Roadmap
 
-| Milestone | Target | Scope | Status |
-| --- | --- | --- | --- |
-| 0 | v0.1.0-alpha | CMake, library, CLI, development tooling, CI | Implemented |
-| 1 | v0.1.0 | Typed storage, CSV ingestion, schema inspection, row preview | Implemented |
-| 2 | v0.2.0 | C++ scan, projection, filter, limit, COUNT, SUM, MIN, MAX, AVG | Planned |
-| 3 | v0.3.0 | SQL lexer, parser, AST, binding, and plans for a restricted SELECT grammar | Planned |
-| 4 | v0.4.0 | GROUP BY, ORDER BY, predicates, aliases, hash aggregation, NULL and validity, EXPLAIN | Planned |
-| 5 | v0.5.0 | Record batches, selection vectors, and scalar versus vectorized measurements | Planned |
-| 6 | v0.6.0 | Parallel scan and aggregation, deterministic merging, worker scaling, ThreadSanitizer | Planned |
-| 7 | v0.7.0 | Predicate pushdown, pruning, folding, estimates, plan ordering and visualization | Planned |
-| 8 | v0.8.0 | Versioned columnar files, bounds checks, corruption detection, compression and mapping experiments | Planned |
-| 9 | v0.9.0 | SIMD, joins, dictionary encoding, Parquet, Arrow interchange, Python bindings, profiling, memory budgeting | Planned |
-| 10 | v1.0.0 | Evaluate API, grammar, file compatibility, measurements, documentation, and platform stability | Planned |
+| Area | Status |
+| --- | --- |
+| Engineering, C++ API, and CLI | Shipped in v0.1.0 |
+| Typed columnar storage and CSV loading | Shipped in v0.1.0. Database imports, NULL bitmaps, and type inference added in v0.2.0. |
+| SQL lexer, parser, binding, and execution | Shipped in v0.2.0 for the [documented dialect](sql-support.md). |
+| Projection, filter, limit, aggregation, joins, ordering, and EXPLAIN | Shipped in v0.2.0. |
+| Persistent table snapshots and local workbench | Shipped in v0.2.0. |
+| Wider SQL and data model | Planned CTEs, subqueries, set operators, window functions, dates, decimal values, keys, and secondary indexes. |
+| Batch execution and optimization | Planned batches, column pruning on disk, predicate pushdown, join selection, and statistics. |
+| Parallel and out-of-core execution | Planned worker scheduling, thread-local aggregation, spilling, and memory budgets. |
+| Durable transactions and interoperability | Planned crash recovery, stronger snapshot isolation, checksums, Parquet, Arrow interchange, and Python bindings. |
 
-Each milestone will define its semantics and release tests before expanding the public surface. Optimizations will be checked against unoptimized results. SQL differential tests can use an external reference engine in development. File persistence will document compatibility and durability guarantees once tested.
+The next milestones should widen the SQL subset, improve query plans with measured workloads, and decide durability and compatibility contracts before stabilizing the format.

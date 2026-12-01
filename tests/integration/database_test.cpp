@@ -1,0 +1,285 @@
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "stratum/database.hpp"
+#include "test_support.hpp"
+
+namespace stratum {
+namespace {
+
+using test::expect_error;
+using Rows = std::vector<std::vector<Value>>;
+
+Value integer(std::int64_t number) { return number; }
+Value text(const char* characters) { return std::string(characters); }
+constexpr auto yes = Boolean::true_value;
+constexpr auto no = Boolean::false_value;
+const Value null{};
+
+void populate(Database& database) {
+    (void)database.execute(
+        "CREATE TABLE items (id INT64 NOT NULL, category TEXT, price DOUBLE, active BOOLEAN)");
+    (void)database.execute("INSERT INTO items VALUES "
+                           "(1,'a',10,true),(2,'b',20,false),(3,'a',30,NULL),"
+                           "(4,NULL,NULL,true),(5,'a',10,true)");
+}
+
+class TempDirectory {
+  public:
+    TempDirectory() {
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const auto time = std::chrono::steady_clock::now().time_since_epoch().count();
+            path_ = std::filesystem::temp_directory_path() /
+                    ("stratum-test-" + std::to_string(time) + "-" + std::to_string(attempt));
+            if (std::filesystem::create_directory(path_))
+                return;
+        }
+        throw std::runtime_error("could not create test directory");
+    }
+
+    ~TempDirectory() {
+        std::error_code unused;
+        std::filesystem::remove_all(path_, unused);
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+  private:
+    std::filesystem::path path_;
+};
+
+TEST(Database, FiltersWithNullLogicAndBindsExpressions) {
+    Database database;
+    populate(database);
+    const auto result =
+        database.execute("SELECT id, category, price * 2 AS adjusted, NOT active AS disabled "
+                         "FROM items WHERE (price BETWEEN 10 AND 30 AND id IN (1, 3, NULL)) "
+                         "OR category IS NULL ORDER BY adjusted DESC NULLS LAST");
+    ASSERT_EQ(result.columns.size(), 4U);
+    EXPECT_EQ(result.columns[2].name, "adjusted");
+    EXPECT_EQ(result.columns[2].type, DataType::double_precision);
+    EXPECT_EQ(result.rows, (Rows{{integer(3), text("a"), 60.0, null},
+                                 {integer(1), text("a"), 20.0, no},
+                                 {integer(4), null, null, no}}));
+
+    const auto logic = database.execute(
+        "SELECT false AND NULL, true OR NULL, true AND NULL, NOT NULL, "
+        "1 NOT IN (2, NULL), NULL BETWEEN 0 AND 1, lower('HELLO'), 'It''s' || ' ready'");
+    EXPECT_EQ(logic.rows,
+              (Rows{{no, yes, null, null, null, null, text("hello"), text("It's ready")}}));
+
+    const auto cast = database.execute(
+        "/* comment */ SELECT CASE WHEN true THEN CAST('42' AS BIGINT) ELSE 1/0 END, "
+        "CAST(-2.75 AS INT64), COALESCE(NULL, 'done'), 'table' LIKE 't_ble'; -- end");
+    EXPECT_EQ(cast.rows, (Rows{{integer(42), integer(-2), text("done"), yes}}));
+}
+
+TEST(Database, GroupsSortsAndDeduplicates) {
+    Database database;
+    populate(database);
+    const auto grouped =
+        database.execute("SELECT category, COUNT(*) AS n, COUNT(price), COUNT(DISTINCT price), "
+                         "SUM(price), AVG(price), MIN(price), MAX(price) FROM items "
+                         "GROUP BY category HAVING COUNT(*) >= 1 ORDER BY n DESC, 1 NULLS LAST");
+    ASSERT_EQ(grouped.rows.size(), 3U);
+    EXPECT_EQ(grouped.rows[0], (std::vector<Value>{text("a"), integer(3), integer(3), integer(2),
+                                                   50.0, 50.0 / 3.0, 10.0, 30.0}));
+    EXPECT_EQ(grouped.rows[1], (std::vector<Value>{text("b"), integer(1), integer(1), integer(1),
+                                                   20.0, 20.0, 20.0, 20.0}));
+    EXPECT_EQ(grouped.rows[2], (std::vector<Value>{null, integer(1), integer(0), integer(0), null,
+                                                   null, null, null}));
+    EXPECT_EQ(
+        database.execute("SELECT DISTINCT category FROM items ORDER BY category NULLS FIRST").rows,
+        (Rows{{null}, {text("a")}, {text("b")}}));
+    EXPECT_EQ(database
+                  .execute("SELECT UPPER(category) AS c FROM items GROUP BY UPPER(category) "
+                           "HAVING COUNT(*) > 1 ORDER BY c")
+                  .rows,
+              (Rows{{text("A")}}));
+    EXPECT_EQ(
+        database.execute("SELECT COUNT(*), SUM(price), AVG(price) FROM items WHERE false").rows,
+        (Rows{{integer(0), null, null}}));
+}
+
+TEST(Database, UsesStableBoundedOrderingAndStopsUnorderedScans) {
+    Database database;
+    populate(database);
+    const auto ordered =
+        database.execute("SELECT id FROM items ORDER BY price ASC LIMIT 3 OFFSET 1");
+    EXPECT_EQ(ordered.rows, (Rows{{integer(5)}, {integer(2)}, {integer(3)}}));
+    EXPECT_EQ(ordered.metrics.rows_scanned, 5U);
+
+    auto capped = database.execute("SELECT id FROM items OFFSET 1", {.max_rows = 2});
+    EXPECT_EQ(capped.rows, (Rows{{integer(2)}, {integer(3)}}));
+    EXPECT_EQ(capped.metrics.rows_scanned, 4U);
+    EXPECT_TRUE(capped.truncated);
+    capped = database.execute(
+        "SELECT id FROM items ORDER BY price DESC NULLS FIRST LIMIT 3 OFFSET 1", {.max_rows = 1});
+    EXPECT_EQ(capped.rows, (Rows{{integer(3)}}));
+    EXPECT_TRUE(capped.truncated);
+    EXPECT_FALSE(database.execute("SELECT id FROM items LIMIT 2", {.max_rows = 2}).truncated);
+    EXPECT_EQ(database.execute("SELECT id FROM items LIMIT 0").metrics.rows_scanned, 0U);
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM items").metrics.rows_scanned, 0U);
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM items").rows, (Rows{{integer(5)}}));
+}
+
+TEST(Database, JoinsNullsAndManyToManyKeysCorrectly) {
+    Database database;
+    (void)database.execute("CREATE TABLE t (id INT64, label TEXT)");
+    (void)database.execute("CREATE TABLE u (id DOUBLE, tag TEXT)");
+    (void)database.execute("INSERT INTO t VALUES (1,'one'),(2,'two'),(NULL,'missing'),"
+                           "(9007199254740993,'large')");
+    (void)database.execute("INSERT INTO u VALUES (1,'a'),(1,'b'),(3,'c'),(NULL,'d'),"
+                           "(9007199254740992.0,'rounded')");
+    const auto joined = database.execute("SELECT t.label, u.tag FROM t LEFT JOIN u ON t.id=u.id "
+                                         "ORDER BY 1, 2");
+    EXPECT_EQ(joined.rows, (Rows{{text("large"), null},
+                                 {text("missing"), null},
+                                 {text("one"), text("a")},
+                                 {text("one"), text("b")},
+                                 {text("two"), null}}));
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM t JOIN u ON t.id=u.id").rows,
+              (Rows{{integer(2)}}));
+    EXPECT_EQ(database.execute("SELECT t.label, u.tag FROM t JOIN u ON t.id + 2 = u.id").rows,
+              (Rows{{text("one"), text("c")}}));
+    const auto plan = database.execute("EXPLAIN SELECT t.label FROM t JOIN u ON t.id=u.id");
+    ASSERT_GE(plan.rows.size(), 2U);
+    EXPECT_NE(std::get<std::string>(plan.rows[1][0]).find("hash join"), std::string::npos);
+    EXPECT_EQ(plan.metrics.rows_scanned, 0U);
+    expect_error([&] { (void)database.execute("SELECT id FROM t JOIN u ON t.id=u.id"); },
+                 ErrorCode::sql_semantic, "ambiguous");
+}
+
+TEST(Database, CreatesAndChangesTablesAsSingleStatements) {
+    Database database;
+    populate(database);
+    const auto created =
+        database.execute("CREATE TABLE cheap AS SELECT id, price FROM items WHERE price < 15");
+    EXPECT_EQ(created.affected_rows, 2U);
+    EXPECT_EQ(
+        database.execute("INSERT INTO cheap SELECT id, price FROM items WHERE id=2").affected_rows,
+        1U);
+    EXPECT_EQ(database.execute("UPDATE cheap SET id=2*id, price=CAST(id AS DOUBLE) WHERE id=1")
+                  .affected_rows,
+              1U);
+    EXPECT_EQ(database.execute("SELECT * FROM cheap ORDER BY price").rows,
+              (Rows{{integer(2), 1.0}, {integer(5), 10.0}, {integer(2), 20.0}}));
+    EXPECT_EQ(database.execute("DELETE FROM cheap WHERE price=20").affected_rows, 1U);
+    EXPECT_EQ(database.execute("INSERT INTO cheap (id) VALUES (9)").affected_rows, 1U);
+    EXPECT_EQ(database.execute("SELECT price FROM cheap WHERE id=9").rows, (Rows{{null}}));
+    expect_error(
+        [&] {
+            (void)database.execute("INSERT INTO items VALUES (6,'ok',7,true),(NULL,'bad',7,true)");
+        },
+        ErrorCode::constraint, "does not allow NULL");
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM items").rows, (Rows{{integer(5)}}));
+    (void)database.execute("DROP TABLE IF EXISTS cheap");
+    EXPECT_EQ(database.execute("SHOW TABLES").rows, (Rows{{text("items")}}));
+}
+
+TEST(Database, RejectsInvalidQueriesAndCheckedNumericOverflow) {
+    Database database;
+    populate(database);
+    for (const auto* sql : {"SELECT; SELECT 1", "SELECT 1; SELECT 2", "SELECT ((1)",
+                            "SELECT 'unclosed", "SELECT 1e+", "CREATE TABLE missing"}) {
+        SCOPED_TRACE(sql);
+        expect_error([&] { (void)database.execute(sql); }, ErrorCode::sql_syntax, "SQL at byte");
+    }
+    for (const auto* sql : {"SELECT unknown FROM items", "SELECT id, SUM(price) FROM items",
+                            "SELECT count(sum(id)) FROM items", "SELECT id FROM items WHERE 1",
+                            "SELECT DISTINCT id FROM items ORDER BY price", "SELECT like('x')"}) {
+        SCOPED_TRACE(sql);
+        expect_error([&] { (void)database.execute(sql); }, ErrorCode::sql_semantic);
+    }
+    for (const auto* sql :
+         {"SELECT 9223372036854775807 + 1", "SELECT 1/0", "SELECT -9223372036854775808 / (-1)",
+          "SELECT ABS(-9223372036854775808)", "SELECT -2 * 9223372036854775807"}) {
+        SCOPED_TRACE(sql);
+        expect_error([&] { (void)database.execute(sql); }, ErrorCode::arithmetic);
+    }
+    EXPECT_EQ(database
+                  .execute("SELECT 9223372036854775807 < 9223372036854775808.0, "
+                           "-9223372036854775808 % -1, false AND 1/0=7")
+                  .rows,
+              (Rows{{yes, integer(0), no}}));
+}
+
+TEST(Database, PersistsNullBitmapsAndChangesAcrossHandles) {
+    const TempDirectory temp;
+    const auto db_path = temp.path() / "data";
+    {
+        Database database(db_path);
+        (void)database.execute("CREATE TABLE flags (n INT64 NOT NULL, flag BOOLEAN, note TEXT)");
+        (void)database.execute(
+            "INSERT INTO flags (n, flag) VALUES "
+            "(1,true),(2,true),(3,false),(4,true),(5,true),(6,false),(7,true),(8,true),"
+            "(9,NULL),(10,false),(11,NULL)");
+    }
+    Database first(db_path);
+    Database second(db_path);
+    EXPECT_EQ(first.execute("SELECT n FROM flags WHERE flag IS NULL ORDER BY n").rows,
+              (Rows{{integer(9)}, {integer(11)}}));
+    EXPECT_EQ(first.execute("DESCRIBE flags").rows[0],
+              (std::vector<Value>{text("n"), text("int64"), no}));
+    EXPECT_EQ(second.execute("UPDATE flags SET note='seen', flag=false WHERE n=9").affected_rows,
+              1U);
+    EXPECT_EQ(first.execute("SELECT note, flag FROM flags WHERE n=9").rows,
+              (Rows{{text("seen"), no}}));
+    EXPECT_EQ(
+        second.execute("INSERT INTO flags (n, flag) VALUES (12,true),(13,NULL)").affected_rows, 2U);
+    EXPECT_EQ(first.execute("SELECT n FROM flags WHERE flag IS NULL ORDER BY n").rows,
+              (Rows{{integer(11)}, {integer(13)}}));
+}
+
+TEST(Database, PreservesDataOnFailedStatementsAndDetectsBrokenFiles) {
+    const TempDirectory temp;
+    const auto db_path = temp.path() / "data";
+    Database database(db_path);
+    populate(database);
+    expect_error(
+        [&] { (void)database.execute("UPDATE items SET id=CASE WHEN id=2 THEN NULL ELSE 99 END"); },
+        ErrorCode::constraint);
+    EXPECT_EQ(database.execute("SELECT id FROM items ORDER BY id LIMIT 2").rows,
+              (Rows{{integer(1)}, {integer(2)}}));
+    const auto lock_path = db_path / ".stratum-write";
+    ASSERT_TRUE(std::filesystem::create_directory(lock_path));
+    expect_error([&] { (void)database.execute("DELETE FROM items"); }, ErrorCode::database_busy);
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM items").rows, (Rows{{integer(5)}}));
+    ASSERT_TRUE(std::filesystem::remove(lock_path));
+    std::filesystem::resize_file(db_path / "items.stbl", 26);
+    expect_error([&] { (void)database.execute("SELECT * FROM items"); },
+                 ErrorCode::database_format);
+}
+
+TEST(Database, ImportsTypesConservativelyAndRequiresExplicitReplacement) {
+    const TempDirectory temp;
+    const auto input = temp.path() / "input.csv";
+    std::ofstream(input) << "id,amt,active,zip,big,mixed,blank\n"
+                            "1,12.00,true,012,9223372036854775807,9007199254740993,\n"
+                            "2,,false,013,9223372036854775807,1.5,\n";
+    Database database;
+    EXPECT_EQ(database.import_csv("data", input), 2U);
+    const auto loaded = database.execute("SELECT * FROM data WHERE id=2");
+    EXPECT_EQ(loaded.rows,
+              (Rows{{integer(2), null, no, text("013"),
+                     integer(std::numeric_limits<std::int64_t>::max()), text("1.5"), text("")}}));
+    expect_error([&] { (void)database.import_csv("data", input); }, ErrorCode::sql_semantic,
+                 "already exists");
+    ImportOptions options;
+    options.replace = true;
+    options.all_text = true;
+    EXPECT_EQ(database.import_csv("data", input, options), 2U);
+    EXPECT_EQ(database.execute("SELECT id, amt FROM data LIMIT 1").rows,
+              (Rows{{text("1"), text("12.00")}}));
+    expect_error([&] { (void)database.import_csv("../escape", input); }, ErrorCode::sql_semantic);
+}
+
+} // namespace
+} // namespace stratum

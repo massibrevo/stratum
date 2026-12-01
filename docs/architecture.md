@@ -1,36 +1,30 @@
 # Architecture
 
-## Implemented in v0.1.0
+## Implemented
 
 ```mermaid
 flowchart LR
-    CLI["stratum CLI"] --> API["Engine API"]
-    CPP["Embedding application"] --> API
-    CSV["CSV file"] --> IO["Record reader and typed conversion"]
-    API --> IO
-    IO --> TABLE["Table"]
-    TABLE --> SCHEMA["Ordered schema"]
-    TABLE --> COLUMNS["Typed column buffers"]
+    UI["Optional loopback workbench"] --> CLI["Stratum CLI"]
+    CLI --> DB["Database API"]
+    CPP["Embedding application"] --> DB
+    DB --> PARSE["SQL lexer and parser"]
+    PARSE --> BIND["Name and type binding"]
+    BIND --> EXEC["Scan, join, filter, aggregate, sort"]
+    EXEC --> RESULT["Typed query result"]
+    EXEC --> CATALOG["In-memory or directory catalog"]
+    DB --> CSV["CSV ingestion"]
+    CSV --> STORAGE["Typed column buffers"]
+    CATALOG --> STORAGE
+    CATALOG --> SNAPSHOTS["Versioned table snapshots"]
 ```
 
-The CLI parses arguments and formats output. The engine is a stateless library entry point. The CSV reader decodes one record at a time and builds buffers locally. The table is returned by value after header, record width, and type validation succeed. Storage has no input-format dependencies and the public API has no CLI dependencies.
+The C++ library owns parsing, binding, storage, and execution. CLI queries use the public `Database` API, and the optional workbench invokes the CLI without shell evaluation. Storage and CSV structures do not depend on SQL. Each statement produces a fully bound execution plan before scanning rows. DML builds a replacement table privately and commits only after validation succeeds.
 
-- [Columnar storage](internals/storage.md) covers invariants, ownership, access costs, and layout choices.
-- [CSV ingestion](internals/csv.md) covers the input contract, parser states, numeric conversion, and failure cases.
-- [Engine and CLI boundaries](internals/interfaces.md) covers API composition, diagnostics, and presentation.
+- [Database, SQL, and workbench internals](internals/database.md)
+- [Columnar storage](internals/storage.md)
+- [CSV parsing and inference](internals/csv.md)
+- [Engine and CLI boundaries](internals/interfaces.md)
 
-## Planned query pipeline
+## Planned
 
-```mermaid
-flowchart LR
-    SQL["SQL input"] --> AST["Lexer, parser, and AST"]
-    AST --> BIND["Binder and catalog"]
-    BIND --> LOGICAL["Logical plan"]
-    LOGICAL --> OPT["Optimizer"]
-    OPT --> PHYSICAL["Physical plan"]
-    PHYSICAL --> EXEC["Execution operators"]
-    EXEC --> RESULT["Query result"]
-    EXEC --> STORAGE["Columnar storage"]
-```
-
-The planned stages in this diagram have no public interfaces in v0.1.0. Milestone 2 introduces a C++ operator interface ahead of SQL. A catalog, SQL parsing, binding, and plans follow in subsequent milestones. The plan will evolve as each stage is implemented. See the [roadmap](roadmap.md) and [decision records](adr/README.md).
+The current executor supports typed scans, equality hash joins, grouped aggregation, and bounded sort. Batch operators, a cost-based optimizer, statistics, indexes, parallel execution, and an out-of-core storage design are future engineering milestones. See the [roadmap](roadmap.md) and [decision records](adr/README.md).

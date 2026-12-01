@@ -18,4 +18,4 @@ For `C` columns, constructing a table validates metadata in O(C). Schema constru
 
 An array of row structs would improve locality for full-row materialization and complicate reads of a single column. A shared buffer with offsets would reduce allocations for some string workloads while adding ownership and bounds metadata. Separate vectors keep lifetimes visible, permit contiguous numeric reads, and make full-row preview visit several buffers. The [performance guide](../performance.md) measures one in-memory column workload.
 
-The layout is in memory only. Fixed-size batches, validity bitmaps, pooled string storage, and memory budgets are future experiments.
+Nullable SQL columns use an optional packed validity bitmap. An empty bitmap denotes an entirely present column. `value_at` returns an owned scalar or NULL. `at<T>` rejects NULL positions, and `values<T>` exposes raw typed storage with placeholder elements at those positions. Inspect the bitmap before reading a borrowed nullable span. Fixed-size batches, pooled strings, and memory budgets are future experiments. [Persistence and execution details](database.md)

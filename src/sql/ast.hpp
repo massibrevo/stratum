@@ -1,0 +1,160 @@
+#pragma once
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "stratum/storage/schema.hpp"
+
+namespace stratum::detail {
+
+enum class ExprKind {
+    literal,
+    column,
+    star,
+    unary,
+    binary,
+    call,
+    column_slot,
+    group_slot,
+    aggregate_slot,
+};
+
+enum class Operation {
+    none,
+    positive,
+    negative,
+    add,
+    subtract,
+    multiply,
+    divide,
+    modulo,
+    concat,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    and_,
+    or_,
+    not_,
+    is_null,
+    is_not_null,
+    like,
+    in,
+    between,
+    count,
+    sum,
+    avg,
+    min,
+    max,
+    abs,
+    lower,
+    upper,
+    length,
+    coalesce,
+    case_,
+    cast,
+};
+
+struct Expr {
+    ExprKind kind = ExprKind::literal;
+    std::size_t offset = 0;
+    std::string text;
+    std::string qualifier;
+    Value literal;
+    std::vector<Expr> args;
+    std::size_t depth = 1;
+    std::size_t slot = 0;
+    std::optional<DataType> type;
+    Operation operation = Operation::none;
+    bool distinct = false;
+};
+
+struct Projection {
+    Expr expression;
+    std::string alias;
+};
+
+struct Source {
+    std::string table;
+    std::string alias;
+};
+
+struct Join {
+    Source source;
+    Expr on;
+    bool left = false;
+};
+
+struct Order {
+    Expr expression;
+    bool descending = false;
+    bool nulls_first = false;
+    std::optional<std::size_t> projection;
+};
+
+struct Select {
+    std::vector<Projection> projections;
+    std::optional<Source> from;
+    std::vector<Join> joins;
+    std::optional<Expr> where;
+    std::vector<Expr> group_by;
+    std::optional<Expr> having;
+    std::vector<Order> order_by;
+    std::optional<std::size_t> limit;
+    std::size_t offset = 0;
+    bool distinct = false;
+    bool explain = false;
+};
+
+struct Create {
+    std::string table;
+    std::vector<ColumnDefinition> columns;
+    bool if_not_exists = false;
+    std::optional<Select> select;
+};
+
+struct Drop {
+    std::string table;
+    bool if_exists = false;
+};
+
+struct Insert {
+    std::string table;
+    std::vector<std::string> columns;
+    std::vector<std::vector<Expr>> rows;
+    std::optional<Select> select;
+};
+
+struct Assignment {
+    std::string name;
+    Expr value;
+};
+
+struct Update {
+    std::string table;
+    std::vector<Assignment> assignments;
+    std::optional<Expr> where;
+};
+
+struct Delete {
+    std::string table;
+    std::optional<Expr> where;
+};
+
+struct ShowTables {};
+struct Describe {
+    std::string table;
+};
+
+using Statement = std::variant<Select, Create, Drop, Insert, Update, Delete, ShowTables, Describe>;
+inline constexpr std::size_t max_sql_bytes = 1024 * 1024;
+
+[[nodiscard]] Statement parse_sql(std::string_view sql);
+
+} // namespace stratum::detail

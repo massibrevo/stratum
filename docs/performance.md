@@ -49,9 +49,9 @@ PY
 done
 ```
 
-## Baseline measured on 2026-12-01
+## v0.1.0 ingestion and column access baseline
 
-Apple M3 Pro, arm64, 18 GB RAM, macOS 27.2 (26B123). Apple Clang 21.0.0 (clang-2100.3.34.2), macOS 14 deployment target, Release, CMake 3.31.6, Ninja 1.13.0, Google Benchmark 1.9.1, and Python 3.15.2. Measurements use the reproduction configuration above. Google Benchmark could not determine CPU frequency or set thread affinity on this host. The hardware identification comes from macOS System Information.
+Measured on 2026-12-01. Apple M3 Pro, arm64, 18 GB RAM, macOS 27.2 (26B123). Apple Clang 21.0.0 (clang-2100.3.34.2), macOS 14 deployment target, Release, CMake 3.31.6, Ninja 1.13.0, Google Benchmark 1.9.1, and Python 3.15.2. Measurements use the reproduction configuration above. Google Benchmark could not determine CPU frequency or set thread affinity on this host. The hardware identification comes from macOS System Information.
 
 The first table reports median elapsed time and throughput over three repetitions. Iteration counts are per repetition. MiB and GiB use powers of 1024.
 
@@ -71,4 +71,37 @@ Each memory observation below comes from one fresh CLI process with stdout redir
 | 1,000,000 | 398 ms | 80.2 MiB |
 | 10,000,000 | 4.30 s | 843.9 MiB |
 
-Allocation counts and controlled cold-cache measurements are pending. Query latency and worker scaling are future workloads.
+Allocation counts and controlled cold-cache measurements are pending. Worker scaling is a future workload.
+
+
+## v0.2.0 query baseline
+
+Measured on 2026-12-01 on the same Apple M3 Pro with Apple Clang 21.0.0 (clang-2100.3.34.2), the Release preset, and the same seed-42 inputs. Four SQL workloads populate an in-memory database with the explicit transactions schema before timing. Each timed iteration includes parsing, binding, execution, and result construction. CSV loading is outside the measured interval.
+
+```sh
+build/bench/stratum_bench \
+  --csv=datasets/generated/transactions-1000.csv \
+  --csv=datasets/generated/transactions-100000.csv \
+  --csv=datasets/generated/transactions-1000000.csv \
+  --benchmark_filter='^sql_' --benchmark_min_time=0.15s --benchmark_repetitions=3 \
+  --benchmark_out=build/bench/sql-results.json --benchmark_out_format=json
+```
+
+| Rows | Filtered SUM | GROUP BY and SUM | ORDER BY LIMIT 10 | Metadata COUNT |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 24.5 µs | 48.7 µs | 32.1 µs | 0.518 µs |
+| 100,000 | 2.45 ms | 4.81 ms | 2.96 ms | 0.516 µs |
+| 1,000,000 | 22.6 ms | 46.9 ms | 26.8 ms | 0.515 µs |
+
+Figures are medians over three repetitions. At one million rows the selected iterations per repetition were 9, 4, 8, and 405,624 in table order. The first three workloads scanned all one million rows. The metadata count examined no rows.
+
+A separate one-million-row persistent run imported the same dataset with the explicit schema. Its table snapshot occupied 38,200,613 bytes. Each query ran in a fresh CLI process, with one warm-up and five measurements. The OS file cache was uncontrolled.
+
+| Persisted workload | Median engine time | Median end-to-end CLI time |
+| --- | ---: | ---: |
+| `SELECT COUNT(*) FROM transactions` | 0.050 ms | 3.02 ms |
+| `SELECT SUM(amount) FROM transactions WHERE amount >= 1000.00` | 53.5 ms | 56.9 ms |
+| `SELECT country, COUNT(*), SUM(amount) AS total FROM transactions GROUP BY country ORDER BY total DESC` | 78.6 ms | 81.8 ms |
+| `SELECT transaction_id, amount FROM transactions ORDER BY amount DESC LIMIT 10` | 59.1 ms | 62.6 ms |
+
+The CLI timing includes process startup and JSON serialization. To reproduce it, import the one-million-row file with `stratum import transactions FILE --schema transaction_id:int64,country:string,amount:double,year:int64 --db PATH`, then time repeated `stratum sql --db PATH --json STATEMENT` invocations with a monotonic wall clock. The JSON `metrics.elapsedMs` field reports the engine interval.

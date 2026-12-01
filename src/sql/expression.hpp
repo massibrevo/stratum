@@ -1,0 +1,65 @@
+#pragma once
+
+#include <compare>
+#include <limits>
+#include <span>
+
+#include "sql/ast.hpp"
+#include "stratum/storage/column.hpp"
+
+namespace stratum::detail {
+
+struct Field {
+    std::string_view name;
+    std::string_view qualifier;
+    std::size_t source;
+    const Column* column;
+};
+
+struct Aggregate {
+    Operation operation;
+    std::optional<Expr> input;
+    std::optional<DataType> type;
+    bool distinct;
+};
+
+inline constexpr std::size_t missing_row = std::numeric_limits<std::size_t>::max();
+
+struct Row {
+    std::span<const Field> fields;
+    std::span<const std::size_t> positions;
+    std::span<const Value> grouping;
+    std::span<const Value> aggregates;
+
+    [[nodiscard]] Value read(std::size_t slot) const;
+};
+
+void bind_expression(Expr& expression, std::span<const Field> fields,
+                     std::vector<Aggregate>* aggregates = nullptr);
+void require_boolean(const Expr& expression);
+void bind_grouped(Expr& expression, std::span<const Expr> grouping);
+
+[[nodiscard]] Value evaluate(const Expr& expression, const Row& row = {});
+[[nodiscard]] bool matches(const Expr& expression, const Row& row);
+[[nodiscard]] bool same_expression(const Expr& lhs, const Expr& rhs);
+[[nodiscard]] std::strong_ordering compare(const Value& lhs, const Value& rhs);
+[[nodiscard]] std::int64_t checked_add(std::int64_t lhs, std::int64_t rhs);
+
+struct ValueHash {
+    [[nodiscard]] std::size_t operator()(const Value& value) const;
+};
+
+struct ValueEqual {
+    [[nodiscard]] bool operator()(const Value& lhs, const Value& rhs) const;
+};
+
+struct KeyHash {
+    [[nodiscard]] std::size_t operator()(const std::vector<Value>& key) const;
+};
+
+struct KeyEqual {
+    [[nodiscard]] bool operator()(const std::vector<Value>& lhs,
+                                  const std::vector<Value>& rhs) const;
+};
+
+} // namespace stratum::detail

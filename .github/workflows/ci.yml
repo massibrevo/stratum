@@ -29,3 +29,7 @@ jobs:
       - run: build/release/stratum --version
       - run: build/release/stratum inspect datasets/transactions.csv
       - run: build/release/stratum preview datasets/transactions.csv --limit 10
+      - name: Query a persisted table in two processes
+        run: |
+          build/release/stratum import transactions datasets/transactions.csv --db "$RUNNER_TEMP/stratum-data"
+          build/release/stratum sql --db "$RUNNER_TEMP/stratum-data" 'SELECT country, SUM(amount) AS revenue FROM transactions GROUP BY country ORDER BY revenue DESC'

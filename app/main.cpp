@@ -17,18 +17,23 @@
 #include <utility>
 #include <vector>
 
+#include "cli.hpp"
 #include "stratum/engine.hpp"
 
-namespace {
+namespace stratum::cli {
 
 constexpr std::size_t default_limit = 10;
 
 constexpr std::string_view usage = R"(Usage:
   stratum --version
+  stratum sql [--db PATH] [--json | --csv] [--max-rows N] [STATEMENT]
+  stratum import TABLE FILE [--db PATH] [--schema NAME:TYPE,... | --text] [--replace]
   stratum inspect FILE [--schema NAME:TYPE,...]
   stratum preview FILE [--schema NAME:TYPE,...] [--limit N]
 
-Types: int64, double, bool, string. Defaults: text columns and a 10-row preview.
+SQL reads stdin when STATEMENT is omitted. Database path defaults to ./stratum-data.
+Import infers types unless --schema or --text is specified.
+CSV inspect and preview default to text columns. Preview displays up to 10 rows.
 )";
 
 struct Options {
@@ -100,13 +105,14 @@ stratum::Schema parse_schema(std::string_view text) {
     }
 }
 
-std::size_t parse_limit(std::string_view text) {
+std::size_t parse_limit(std::string_view text, std::string_view option) {
     std::size_t limit{};
     const auto* begin = text.data();
     const auto* end = begin + text.size();
     const auto result = std::from_chars(begin, end, limit);
     if (result.ec != std::errc{} || result.ptr != end) {
-        throw std::invalid_argument("--limit expects a nonnegative integer in range");
+        throw std::invalid_argument(std::string(option) +
+                                    " expects a nonnegative integer in range");
     }
     return limit;
 }
@@ -178,9 +184,10 @@ void preview(const stratum::Table& table, std::size_t limit) {
     }
 }
 
-} // namespace
+} // namespace stratum::cli
 
 int main(int argc, char* argv[]) {
+    using namespace stratum::cli;
     const auto args = std::span(argv, static_cast<std::size_t>(argc));
     std::cout.imbue(std::locale::classic());
     if (args.size() <= 1 || (args.size() == 2 && std::string_view(args[1]) == "--help")) {
@@ -193,12 +200,17 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     const bool is_preview = command == "preview";
-    if (args.size() < 3 || (!is_preview && command != "inspect")) {
+    const bool database_command = command == "sql" || command == "import";
+    if (!database_command && (args.size() < 3 || (!is_preview && command != "inspect"))) {
         std::cerr << usage;
         return 2;
     }
 
     try {
+        if (database_command) {
+            run_database(command, args.subspan(2));
+            return std::cout ? 0 : 1;
+        }
         const auto options = parse_options(args.subspan(3), is_preview);
         const stratum::Engine engine;
         const auto table =

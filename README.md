@@ -2,45 +2,47 @@
 
 > A columnar analytical engine built from first principles.
 
-Stratum is an embedded C++20 project for exploring how analytical databases store and process data. The initial release, v0.1.0, implements engineering foundations, typed columnar storage, and CSV ingestion. The core library uses only the C++ standard library and runs offline.
+Stratum is an embedded analytical database and local SQL workbench. It imports CSV files into typed, persistent tables and runs SQL through a standalone C++20 engine. The command-line tool and C++ library work offline with the standard library. The optional browser workbench uses Python's standard library.
 
-## What works today
+## Start with the workbench
 
-- Load a headered CSV file into an in-memory table.
-- Store columns as signed 64-bit integers, doubles, Booleans, or strings.
-- Supply an explicit schema or use the file header with text columns.
-- Inspect row counts and schema, preview rows, and borrow read-only typed column spans from C++.
-
-Tables must fit in memory. The current release has no SQL interface, query operators, NULL values, persistence, type inference, or parallel execution. See the [CSV contract](docs/internals/csv.md) for precise input and conversion rules.
-
-## Build and run
-
-Use CMake 3.24+, Ninja, and a C++20 toolchain. The build targets Apple Silicon macOS and Linux with Apple Clang, Clang, or GCC. The core build requires no downloads once those tools are installed.
-
-From the repository root, run:
+Install CMake 3.24+, Ninja, and a C++20 toolchain. Workbench users also need Python 3.9+.
 
 ```sh
 cmake --preset release
 cmake --build --preset release
-build/release/stratum --version
-build/release/stratum inspect datasets/transactions.csv
-build/release/stratum preview datasets/transactions.csv --limit 10
+python3 workbench/server.py --db stratum-demo --demo --open
 ```
 
-The version command prints `stratum 0.1.0`. The untyped preview preserves the original numeric spelling, such as `120.50`. For typed inspection, pass the ordered schema:
+The sample workspace opens with a sales query. Run SQL from the editor, click a table to inspect its columns, or import your own CSV. Results can be paginated, charted, or exported. The workbench listens only on the loopback address it prints.
+
+![Stratum Workbench showing a SQL query and sales results](docs/workbench.png)
+
+## Use the CLI or C++ library
 
 ```sh
-build/release/stratum inspect datasets/transactions.csv \
-  --schema transaction_id:int64,country:string,amount:double,year:int64
+build/release/stratum --version
+build/release/stratum import transactions datasets/transactions.csv --db stratum-data
+build/release/stratum sql --db stratum-data \
+  'SELECT country, COUNT(*) AS orders, SUM(amount) AS revenue
+   FROM transactions GROUP BY country ORDER BY revenue DESC;'
 ```
 
-Install to a writable prefix with `cmake --install build/release --prefix "$PWD/build/install"`. C++ consumers can use `find_package(Stratum CONFIG REQUIRED)` and link `stratum::engine`. See [getting started](docs/getting-started.md) for an API example, Debug builds, and offline development setup.
+Use the same database directory to reopen tables in another session. Add `--json` for scriptable results or `--db :memory:` for a disposable SQL statement. The standalone `inspect` and `preview` commands still read a CSV directly.
 
-## Architecture
+Install with `cmake --install build/release --prefix "$PWD/build/install"`. C++ applications can use `find_package(Stratum CONFIG REQUIRED)` and link `stratum::engine`. See [getting started](docs/getting-started.md) for the embedding API and all launch options.
 
-The CLI calls the public `Engine` API. A streaming CSV reader validates the header and converts one record at a time into owned typed vectors. The resulting `Table` owns its schema and columns and offers read-only access. The [architecture](docs/architecture.md) describes the implemented boundaries and the planned query pipeline.
+## What v0.2.0 supports
 
-## Tests and benchmarks
+- Persistent local or in-memory databases with `INT64`, `DOUBLE`, `BOOLEAN`, `TEXT`, and SQL `NULL`.
+- CSV import with full-column type inference, an explicit schema, or lossless text mode.
+- SQL filters, expressions, joins, grouping, aggregate functions, ordering, limits, and query plans.
+- `CREATE TABLE`, `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `SHOW TABLES`, and `DESCRIBE`.
+- Typed column buffers, hash joins on simple equality keys, bounded ordering with a result limit, and metadata-only counts.
+
+The [SQL reference](docs/sql-support.md) defines the implemented dialect. Tables and working sets must fit in memory. Multi-statement transactions, secondary indexes, parallel execution, and disk spilling are listed in the [roadmap](docs/roadmap.md).
+
+## Build and verify
 
 ```sh
 cmake --preset dev -DSTRATUM_WARNINGS_AS_ERRORS=ON
@@ -48,16 +50,10 @@ cmake --build --preset dev
 ctest --preset dev
 ```
 
-The development preset enables the pinned GoogleTest dependency, C++ unit tests, API integration tests, and CLI workflow tests. AddressSanitizer and UndefinedBehaviorSanitizer have separate presets. The benchmark preset uses Google Benchmark to measure repeated CSV ingestion and in-memory scans over deterministic synthetic data. See the [benchmark methodology and measurements](docs/performance.md).
+The core build needs no dependency downloads. Developer presets opt into pinned GoogleTest and Google Benchmark archives. Separate AddressSanitizer and UndefinedBehaviorSanitizer presets cover the engine. The [performance guide](docs/performance.md) contains reproducible workloads and measured baselines.
 
-## Project direction
+## Project internals
 
-The next milestone adds scan, projection, filter, limit, and aggregates through C++. SQL parsing follows in a later milestone. The [roadmap](docs/roadmap.md) describes planned execution, optimization, and storage experiments.
+Read the [architecture](docs/architecture.md), the [C++ learning guide](docs/cpp-learning-guide.md), or the [contribution guide](CONTRIBUTING.md). Stratum is distributed under the [Apache License 2.0](LICENSE).
 
-Start with the [C++ learning guide](docs/cpp-learning-guide.md) or [contribution guide](CONTRIBUTING.md). Stratum is distributed under the [Apache License 2.0](LICENSE).
-
-## References
-
-- Resource ownership and interface conventions. [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)
-- CSV conventions that informed the reader. [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180)
-- Development dependencies. [GoogleTest v1.15.2](https://github.com/google/googletest/releases/tag/v1.15.2), [Google Benchmark v1.9.1](https://github.com/google/benchmark/releases/tag/v1.9.1)
+The implementation uses only standard C++20 for the core. The CSV and SQL contracts draw on common conventions. [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines), [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180), [PostgreSQL SELECT reference](https://www.postgresql.org/docs/18/sql-select.html)

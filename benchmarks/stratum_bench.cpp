@@ -8,6 +8,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include "stratum/database.hpp"
 #include "stratum/engine.hpp"
 
 namespace {
@@ -52,6 +53,23 @@ void scan_amount(benchmark::State& state, const std::filesystem::path& path) {
     state.SetBytesProcessed(values * static_cast<std::int64_t>(sizeof(double)));
 }
 
+void sql_query(benchmark::State& state, const std::filesystem::path& path,
+               std::string_view statement) {
+    stratum::Database database;
+    stratum::ImportOptions options;
+    options.schema = transaction_schema();
+    (void)database.import_csv("transactions", path, options);
+    std::int64_t scanned = 0;
+    for (auto _ : state) {
+        const auto result = database.execute(statement);
+        auto rows = result.rows.size();
+        benchmark::DoNotOptimize(rows);
+        scanned = static_cast<std::int64_t>(result.metrics.rows_scanned);
+    }
+    if (scanned != 0)
+        state.SetItemsProcessed(state.iterations() * scanned);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -78,6 +96,22 @@ int main(int argc, char* argv[]) {
             const auto label = std::to_string(index + 1) + "/" + path.filename().string();
             benchmark::RegisterBenchmark("csv_ingest/" + label, ingest_csv, path)->UseRealTime();
             benchmark::RegisterBenchmark("amount_scan/" + label, scan_amount, path)->UseRealTime();
+            benchmark::RegisterBenchmark(
+                "sql_filtered_sum/" + label, sql_query, path,
+                "SELECT SUM(amount) FROM transactions WHERE amount >= 1000.00")
+                ->UseRealTime();
+            benchmark::RegisterBenchmark(
+                "sql_group_by/" + label, sql_query, path,
+                "SELECT country, COUNT(*), SUM(amount) AS total FROM transactions "
+                "GROUP BY country ORDER BY total DESC")
+                ->UseRealTime();
+            benchmark::RegisterBenchmark("sql_order_limit/" + label, sql_query, path,
+                                         "SELECT transaction_id, amount FROM transactions "
+                                         "ORDER BY amount DESC LIMIT 10")
+                ->UseRealTime();
+            benchmark::RegisterBenchmark("sql_metadata_count/" + label, sql_query, path,
+                                         "SELECT COUNT(*) FROM transactions")
+                ->UseRealTime();
         }
         const auto matched = benchmark::RunSpecifiedBenchmarks();
         benchmark::Shutdown();

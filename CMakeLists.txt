@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Stratum VERSION 0.1.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
+project(Stratum VERSION 0.2.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
 
 option(STRATUM_BUILD_TESTS "Build GoogleTest and CLI integration tests" OFF)
 option(STRATUM_BUILD_BENCHMARKS "Build Google Benchmark workloads" OFF)
@@ -44,16 +44,26 @@ function(stratum_configure_target target)
 endfunction()
 
 include(GNUInstallDirs)
+find_package(Threads REQUIRED)
 configure_file(cmake/version.hpp.in generated/version.hpp @ONLY)
 
 add_library(stratum_engine STATIC
+    src/core/database.cpp
     src/core/engine.cpp
+    src/db/catalog.cpp
     src/io/csv.cpp
+    src/io/numeric.cpp
+    src/sql/expression.cpp
+    src/sql/parser.cpp
+    src/sql/select.cpp
+    src/storage/builder.cpp
     src/storage/column.cpp
     src/storage/schema.cpp
+    src/storage/snapshot.cpp
     src/storage/table.cpp
 )
 add_library(stratum::engine ALIAS stratum_engine)
+target_link_libraries(stratum_engine PRIVATE Threads::Threads)
 set_target_properties(stratum_engine PROPERTIES EXPORT_NAME engine)
 target_compile_features(stratum_engine PUBLIC cxx_std_20)
 target_include_directories(stratum_engine PUBLIC
@@ -63,7 +73,7 @@ target_include_directories(stratum_engine PUBLIC
 )
 stratum_configure_target(stratum_engine)
 
-add_executable(stratum app/main.cpp)
+add_executable(stratum app/main.cpp app/database_cli.cpp)
 target_link_libraries(stratum PRIVATE stratum::engine)
 stratum_configure_target(stratum)
 
@@ -93,7 +103,7 @@ if(STRATUM_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_executable(stratum_tests tests/unit/storage_test.cpp tests/unit/csv_test.cpp
-        tests/integration/engine_test.cpp)
+        tests/integration/engine_test.cpp tests/integration/database_test.cpp)
     target_link_libraries(stratum_tests PRIVATE stratum::engine GTest::gtest_main)
     target_include_directories(stratum_tests PRIVATE src tests)
     target_compile_definitions(stratum_tests PRIVATE
@@ -108,6 +118,13 @@ if(STRATUM_BUILD_TESTS)
         "-DDATASET_DIR=${CMAKE_CURRENT_SOURCE_DIR}/datasets"
         "-DFIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/cli_test.cmake")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME Workbench.Http COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/workbench_test.py"
+            "$<TARGET_FILE:stratum>" "${CMAKE_CURRENT_SOURCE_DIR}/workbench/server.py")
+        set_tests_properties(Workbench.Http PROPERTIES TIMEOUT 35 SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 if(STRATUM_BUILD_BENCHMARKS)
@@ -144,3 +161,7 @@ install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/stratum")
 install(EXPORT StratumTargets NAMESPACE stratum:: DESTINATION "${stratum_package_dir}")
 install(FILES "${PROJECT_BINARY_DIR}/StratumConfig.cmake" "${PROJECT_BINARY_DIR}/StratumConfigVersion.cmake"
     DESTINATION "${stratum_package_dir}")
+
+install(FILES workbench/server.py workbench/index.html workbench/app.css workbench/app.js
+    workbench/favicon.png workbench/sample-sales.csv
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/stratum/workbench")

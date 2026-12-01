@@ -18,6 +18,10 @@
 
 Double conversion follows the compiler's standard-library implementation with the classic locale. Decimal money values can be rounded in binary. Use an integer count of minor units when exact arithmetic is required.
 
+## Database import
+
+`Database::import_csv` adds inference without changing `Engine::load_csv`. It considers the entire column and infers Boolean from `true` and `false`, INT64 from integral fields, and DOUBLE from finite decimals or safe mixed numeric values. Inferred numeric or Boolean columns turn decoded empty fields into SQL NULL. Text columns preserve empty fields, and an all-empty column remains text. Leading-zero integers and mixed numbers that would lose integer precision stay text. Date-like strings stay text. Explicit typed schemas retain strict conversion rules. Supply `--text` if exact decoded field spelling is required.
+
 ## Implementation and ownership
 
 `Engine::load_csv` owns a binary-mode `std::ifstream` for the duration of a call. Its internal `read_csv` function takes a stream, so unit tests can exercise decoding directly. `CsvRecords::next` consumes bytes in field-start, unquoted, quoted, and after-quote states. The after-quote state distinguishes an escaped quote from a delimiter or a malformed field. The reader validates the header before processing rows and converts fields into one growable vector per column. Completed vectors move into a table. Any malformed input or exception discards the local buffers by normal destruction.

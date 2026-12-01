@@ -16,7 +16,7 @@ endfunction()
 set(transactions "${DATASET_DIR}/transactions.csv")
 set(schema "transaction_id:int64,country:string,amount:double,year:int64")
 set(header "transaction_id\tcountry\tamount\tyear\n")
-check_cli(0 "stratum 0.1.0\n" "" --version)
+check_cli(0 "stratum 0.2.0\n" "" --version)
 check_cli(0 "Rows: 4\nColumns: 4\ntransaction_id\tstring\ncountry\tstring\namount\tstring\nyear\tstring\n" ""
     inspect "${transactions}")
 check_cli(0 "Rows: 4\nColumns: 4\ntransaction_id\tint64\ncountry\tstring\namount\tdouble\nyear\tint64\n" ""
@@ -36,3 +36,6 @@ check_cli(2 "" "unexpected, repeated, or incomplete option" inspect "${transacti
 check_cli(2 "" "unknown schema type" inspect "${transactions}" --schema "id:integer")
 check_cli(2 "" "duplicate column name" inspect "${transactions}" --schema "id:int64,id:double")
 check_cli(2 "" "Usage:" query "SELECT * FROM transactions")
+check_cli(0 "\"name\",\"number\"\n\"hello, \"\"SQL\"\"\",9\n" "" sql --db :memory: --csv
+    "SELECT 'hello, \"SQL\"' AS name, 9 AS number")
+check_cli(0 "total\n2\n" "" sql --db :memory: "SELECT 2 AS total")

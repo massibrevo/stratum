@@ -157,3 +157,11 @@ The following are optional experiments ahead of their roadmap milestones.
 - Implement a small recursive-descent parser for parenthesized arithmetic. Draw its call tree, then add a token and test malformed input.
 - Split a fixed span into independent ranges and reduce them with `std::jthread`. Merge partials in fixed order and compare the result with a scalar reference. [C++ draft, jthread](https://eel.is/c++draft/thread.jthread.class)
 - Write a scalar integer sum and compare a SIMD implementation with the scalar result over lengths that are not multiples of the lane count. [Arm Neon intrinsics](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html)
+
+## Trace a SQL statement
+
+The parser turns text into a tree of expressions. Binding resolves names and folds source offsets into numeric slots. The row loop can then read a typed column without resolving names again. Step through `SELECT country, SUM(amount) FROM orders GROUP BY country` and inspect the AST before and after binding. As a follow-up, add a scalar function with explicit argument checks and tests for NULL input. [Parser](../src/sql/parser.cpp), [expression binding](../src/sql/expression.cpp), [query execution](../src/sql/select.cpp)
+
+## Compare a hash join with a nested loop
+
+An equality join can index right-hand keys once and probe that index for each left-hand row. Examine the plans for `a.id = b.id` and `a.id + 1 = b.id`. Record how the number of scanned candidates changes as the right table grows. As a follow-up, add an optimization that recognizes an equality conjunct while preserving the other condition. [Join planning and scanning](../src/sql/select.cpp)

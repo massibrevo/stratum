@@ -1,0 +1,145 @@
+order_id,sale_date,region,product,units,revenue
+10001,2026-11-01,Asia Pacific,Atlas,9,648.00
+10002,2026-11-01,North America,Drift,4,60.80
+10003,2026-11-01,Asia Pacific,Atlas,1,64.00
+10004,2026-11-01,North America,Cedar,1,26.10
+10005,2026-11-01,Latin America,Drift,18,342.00
+10006,2026-11-02,North America,Cedar,9,208.80
+10007,2026-11-02,Latin America,Meridian,14,784.70
+10008,2026-11-02,Western Europe,Meridian,11,519.20
+10009,2026-11-02,North America,Atlas,12,912.00
+10010,2026-11-02,Asia Pacific,Atlas,15,960.00
+10011,2026-11-03,Nordics,Harbor,3,96.90
+10012,2026-11-03,Middle East,Cedar,12,313.20
+10013,2026-11-03,Latin America,Atlas,8,608.00
+10014,2026-11-03,Nordics,Meridian,4,236.00
+10015,2026-11-03,Western Europe,Drift,12,205.20
+10016,2026-11-04,Western Europe,Meridian,9,424.80
+10017,2026-11-04,Asia Pacific,Meridian,18,955.80
+10018,2026-11-04,North America,Harbor,9,275.40
+10019,2026-11-04,Asia Pacific,Atlas,8,512.00
+10020,2026-11-04,Latin America,Harbor,9,244.80
+10021,2026-11-05,North America,Cedar,11,287.10
+10022,2026-11-05,Asia Pacific,Harbor,15,459.00
+10023,2026-11-05,Western Europe,Meridian,18,1008.90
+10024,2026-11-05,Latin America,Harbor,13,419.90
+10025,2026-11-05,North America,Meridian,17,1003.00
+10026,2026-11-06,North America,Atlas,4,288.00
+10027,2026-11-06,Asia Pacific,Drift,14,212.80
+10028,2026-11-06,Western Europe,Cedar,15,413.25
+10029,2026-11-06,Nordics,Atlas,4,304.00
+10030,2026-11-06,Latin America,Summit,4,159.60
+10031,2026-11-07,Western Europe,Harbor,1,32.30
+10032,2026-11-07,Nordics,Meridian,17,802.40
+10033,2026-11-07,Middle East,Summit,17,642.60
+10034,2026-11-07,North America,Meridian,18,849.60
+10035,2026-11-07,Asia Pacific,Harbor,1,27.20
+10036,2026-11-08,Nordics,Summit,8,268.80
+10037,2026-11-08,North America,Cedar,3,69.60
+10038,2026-11-08,Latin America,Atlas,18,1296.00
+10039,2026-11-08,North America,Harbor,18,550.80
+10040,2026-11-08,Western Europe,Cedar,14,365.40
+10041,2026-11-09,Nordics,Drift,7,126.35
+10042,2026-11-09,Western Europe,Drift,12,228.00
+10043,2026-11-09,Middle East,Harbor,4,122.40
+10044,2026-11-09,North America,Summit,1,37.80
+10045,2026-11-09,Asia Pacific,Atlas,3,192.00
+10046,2026-11-10,North America,Atlas,11,704.00
+10047,2026-11-10,Asia Pacific,Summit,16,604.80
+10048,2026-11-10,Asia Pacific,Drift,16,273.60
+10049,2026-11-10,Latin America,Harbor,7,190.40
+10050,2026-11-10,North America,Harbor,12,408.00
+10051,2026-11-11,Western Europe,Drift,2,30.40
+10052,2026-11-11,North America,Drift,11,167.20
+10053,2026-11-11,North America,Meridian,18,1062.00
+10054,2026-11-11,North America,Meridian,9,531.00
+10055,2026-11-11,North America,Atlas,15,960.00
+10056,2026-11-12,North America,Cedar,1,23.20
+10057,2026-11-12,Nordics,Meridian,6,354.00
+10058,2026-11-12,Western Europe,Meridian,13,613.60
+10059,2026-11-12,North America,Atlas,13,988.00
+10060,2026-11-12,Nordics,Harbor,10,340.00
+10061,2026-11-13,Latin America,Drift,18,342.00
+10062,2026-11-13,North America,Summit,7,235.20
+10063,2026-11-13,Asia Pacific,Cedar,2,55.10
+10064,2026-11-13,North America,Cedar,16,417.60
+10065,2026-11-13,North America,Cedar,3,78.30
+10066,2026-11-14,North America,Atlas,8,640.00
+10067,2026-11-14,North America,Cedar,8,185.60
+10068,2026-11-14,Asia Pacific,Harbor,17,549.10
+10069,2026-11-14,Nordics,Meridian,11,584.10
+10070,2026-11-14,Western Europe,Meridian,10,590.00
+10071,2026-11-15,Western Europe,Atlas,1,80.00
+10072,2026-11-15,Asia Pacific,Cedar,4,92.80
+10073,2026-11-15,Asia Pacific,Cedar,9,234.90
+10074,2026-11-15,Nordics,Atlas,8,608.00
+10075,2026-11-15,Western Europe,Harbor,18,581.40
+10076,2026-11-16,Asia Pacific,Drift,17,258.40
+10077,2026-11-16,Asia Pacific,Cedar,10,232.00
+10078,2026-11-16,Nordics,Meridian,9,424.80
+10079,2026-11-16,Middle East,Drift,18,307.80
+10080,2026-11-16,Western Europe,Cedar,7,192.85
+10081,2026-11-17,North America,Drift,9,171.00
+10082,2026-11-17,North America,Atlas,3,240.00
+10083,2026-11-17,Middle East,Atlas,1,76.00
+10084,2026-11-17,Latin America,Drift,9,153.90
+10085,2026-11-17,Latin America,Cedar,14,324.80
+10086,2026-11-18,North America,Drift,5,76.00
+10087,2026-11-18,Middle East,Cedar,18,469.80
+10088,2026-11-18,Western Europe,Atlas,10,760.00
+10089,2026-11-18,Middle East,Atlas,12,864.00
+10090,2026-11-18,Asia Pacific,Drift,4,72.20
+10091,2026-11-19,Latin America,Harbor,5,153.00
+10092,2026-11-19,Middle East,Meridian,14,660.80
+10093,2026-11-19,North America,Summit,14,529.20
+10094,2026-11-19,Western Europe,Drift,4,76.00
+10095,2026-11-19,Middle East,Harbor,8,244.80
+10096,2026-11-20,Latin America,Harbor,12,387.60
+10097,2026-11-20,Latin America,Meridian,8,377.60
+10098,2026-11-20,Asia Pacific,Harbor,11,355.30
+10099,2026-11-20,Middle East,Summit,12,504.00
+10100,2026-11-20,Asia Pacific,Cedar,11,255.20
+10101,2026-11-21,North America,Summit,6,239.40
+10102,2026-11-21,North America,Cedar,14,385.70
+10103,2026-11-21,Latin America,Summit,14,470.40
+10104,2026-11-21,Western Europe,Cedar,7,192.85
+10105,2026-11-21,North America,Harbor,1,30.60
+10106,2026-11-22,Western Europe,Atlas,11,836.00
+10107,2026-11-22,Asia Pacific,Atlas,10,760.00
+10108,2026-11-22,Asia Pacific,Summit,13,518.70
+10109,2026-11-22,Asia Pacific,Meridian,14,826.00
+10110,2026-11-22,Asia Pacific,Meridian,10,590.00
+10111,2026-11-23,Asia Pacific,Atlas,10,760.00
+10112,2026-11-23,North America,Cedar,11,319.00
+10113,2026-11-23,Western Europe,Drift,7,133.00
+10114,2026-11-23,Latin America,Drift,6,91.20
+10115,2026-11-23,Western Europe,Drift,11,167.20
+10116,2026-11-24,Latin America,Meridian,10,531.00
+10117,2026-11-24,Latin America,Meridian,1,47.20
+10118,2026-11-24,North America,Harbor,3,102.00
+10119,2026-11-24,Western Europe,Drift,7,133.00
+10120,2026-11-24,Asia Pacific,Meridian,5,236.00
+10121,2026-11-25,Middle East,Atlas,14,1008.00
+10122,2026-11-25,North America,Drift,17,323.00
+10123,2026-11-25,North America,Meridian,4,236.00
+10124,2026-11-25,North America,Harbor,17,549.10
+10125,2026-11-25,Nordics,Harbor,17,578.00
+10126,2026-11-26,Middle East,Cedar,15,391.50
+10127,2026-11-26,Latin America,Harbor,15,484.50
+10128,2026-11-26,Latin America,Drift,9,171.00
+10129,2026-11-26,Asia Pacific,Summit,15,504.00
+10130,2026-11-26,Latin America,Meridian,9,504.45
+10131,2026-11-27,Western Europe,Cedar,3,78.30
+10132,2026-11-27,North America,Harbor,5,153.00
+10133,2026-11-27,North America,Harbor,11,374.00
+10134,2026-11-27,Western Europe,Meridian,14,826.00
+10135,2026-11-27,Middle East,Cedar,1,29.00
+10136,2026-11-28,Western Europe,Summit,10,420.00
+10137,2026-11-28,Middle East,Harbor,18,550.80
+10138,2026-11-28,Asia Pacific,Summit,14,588.00
+10139,2026-11-28,North America,Summit,13,491.40
+10140,2026-11-28,Middle East,Meridian,18,849.60
+10141,2026-11-29,Middle East,Cedar,1,23.20
+10142,2026-11-29,Asia Pacific,Meridian,15,796.50
+10143,2026-11-29,North America,Harbor,11,336.60
+10144,2026-11-29,Western Europe,Summit,13,518.70

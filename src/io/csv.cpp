@@ -1,14 +1,13 @@
 #include "io/csv.hpp"
 
-#include <charconv>
-#include <cmath>
 #include <cstdint>
-#include <locale>
-#include <sstream>
+#include <fstream>
 #include <string_view>
 #include <system_error>
 #include <utility>
 
+#include "io/numeric.hpp"
+#include "storage/builder.hpp"
 #include "stratum/error.hpp"
 
 namespace stratum::detail {
@@ -54,20 +53,6 @@ void check_header(const Schema& actual, const Schema& expected) {
     }
 }
 
-Column::Storage empty_buffer(DataType type) {
-    switch (type) {
-    case DataType::int64:
-        return std::vector<std::int64_t>{};
-    case DataType::double_precision:
-        return std::vector<double>{};
-    case DataType::boolean:
-        return std::vector<Boolean>{};
-    case DataType::string:
-        return std::vector<std::string>{};
-    }
-    throw Error(ErrorCode::invalid_schema, "unknown CSV column type");
-}
-
 [[noreturn]] void invalid_value(std::size_t record, std::size_t field,
                                 const ColumnDefinition& column, const char* reason) {
     throw Error(ErrorCode::invalid_value,
@@ -76,17 +61,12 @@ Column::Storage empty_buffer(DataType type) {
 
 std::int64_t parse_int64(std::string_view text, std::size_t record, std::size_t field,
                          const ColumnDefinition& column) {
-    if (text.starts_with('+') && text.size() > 1 && text[1] >= '0' && text[1] <= '9') {
-        text.remove_prefix(1);
-    }
     std::int64_t value{};
-    const auto* begin = text.data();
-    const auto* end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value);
-    if (result.ec == std::errc::result_out_of_range) {
+    const auto error = decimal_integer(text, value);
+    if (error == std::errc::result_out_of_range) {
         invalid_value(record, field, column, "integer is outside the int64 range");
     }
-    if (result.ec != std::errc{} || result.ptr != end) {
+    if (error != std::errc{}) {
         invalid_value(record, field, column, "expected a base-10 int64");
     }
     return value;
@@ -94,28 +74,11 @@ std::int64_t parse_int64(std::string_view text, std::size_t record, std::size_t 
 
 double parse_double(const std::string& text, std::size_t record, std::size_t field,
                     const ColumnDefinition& column) {
-    constexpr auto* expected = "expected a finite decimal double in range";
-    if (text.find_first_not_of("0123456789.+-eE") != std::string::npos) {
-        invalid_value(record, field, column, expected);
+    const auto value = decimal_double(text);
+    if (!value) {
+        invalid_value(record, field, column, "expected a finite decimal double in range");
     }
-
-    // Floating-point from_chars is unavailable on some Apple deployment targets.
-    std::istringstream input(text);
-    input.imbue(std::locale::classic());
-    double value{};
-    input >> std::noskipws >> value;
-    // libc++ can signal range failure while returning a valid subnormal value.
-    const bool conversion_failed = input.fail() && std::fpclassify(value) != FP_SUBNORMAL;
-    if (input.bad() || conversion_failed || !input.eof() || !std::isfinite(value)) {
-        invalid_value(record, field, column, expected);
-    }
-    if (value == 0.0) {
-        const auto mantissa = std::string_view(text).substr(0, text.find_first_of("eE"));
-        if (mantissa.find_first_of("123456789") != std::string_view::npos) {
-            invalid_value(record, field, column, "double underflowed to zero");
-        }
-    }
-    return value;
+    return *value;
 }
 
 Boolean parse_boolean(std::string_view text, std::size_t record, std::size_t field,
@@ -144,6 +107,81 @@ void append_value(Column::Storage& buffer, std::string& text, std::size_t record
             }
         },
         buffer);
+}
+
+DataType infer_type(const std::vector<std::string>& values) {
+    bool boolean = true;
+    bool numeric = true;
+    bool decimal = false;
+    bool has_value = false;
+    bool large_integer = false;
+    constexpr std::int64_t exact_integer_limit = 1LL << 53;
+    for (const auto& text : values) {
+        if (text.empty()) {
+            continue;
+        }
+        has_value = true;
+        boolean = boolean && (text == "true" || text == "false");
+        if (numeric) {
+            std::string_view digits(text);
+            if (digits.starts_with('-') || digits.starts_with('+')) {
+                digits.remove_prefix(1);
+            }
+            const bool padded =
+                digits.size() > 1 && digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9';
+            std::int64_t value{};
+            if (!padded && decimal_integer(text, value) == std::errc{}) {
+                large_integer =
+                    large_integer || value > exact_integer_limit || value < -exact_integer_limit;
+            } else if (!padded && text.find_first_of(".eE") != std::string::npos &&
+                       decimal_double(text)) {
+                decimal = true;
+            } else {
+                numeric = false;
+            }
+        }
+        if (!numeric && !boolean) {
+            return DataType::string;
+        }
+    }
+    if (!has_value) {
+        return DataType::string;
+    }
+    if (boolean) {
+        return DataType::boolean;
+    }
+    if (numeric && !(decimal && large_integer)) {
+        return decimal ? DataType::double_precision : DataType::int64;
+    }
+    return DataType::string;
+}
+
+Table inferred_table(const Schema& schema, std::vector<Column::Storage> buffers) {
+    std::vector<ColumnDefinition> definitions(schema.columns().begin(), schema.columns().end());
+    std::vector<Column> columns;
+    columns.reserve(buffers.size());
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        auto& data = std::get<std::vector<std::string>>(buffers[index]);
+        auto& definition = definitions[index];
+        definition.type = infer_type(data);
+        if (definition.type == DataType::string) {
+            columns.emplace_back(std::move(buffers[index]));
+            continue;
+        }
+        auto typed = empty_storage(definition.type);
+        std::visit([&](auto& values) { values.reserve(data.size()); }, typed);
+        std::vector<std::uint8_t> validity(data.size() / 8 + (data.size() % 8 != 0), 0);
+        for (std::size_t row = 0; row < data.size(); ++row) {
+            if (data[row].empty()) {
+                std::visit([](auto& values) { values.emplace_back(); }, typed);
+            } else {
+                append_value(typed, data[row], row + 2, index + 1, definition);
+                validity[row / 8] |= static_cast<std::uint8_t>(1U << (row % 8));
+            }
+        }
+        columns.emplace_back(std::move(typed), std::move(validity));
+    }
+    return Table(Schema(std::move(definitions)), std::move(columns));
 }
 
 } // namespace
@@ -224,7 +262,7 @@ bool CsvRecords::next(std::vector<std::string>& fields) {
     return true;
 }
 
-Table read_csv(std::istream& input, const Schema* explicit_schema) {
+Table read_csv(std::istream& input, const Schema* explicit_schema, bool infer) {
     CsvRecords records(input);
     std::vector<std::string> fields;
     if (!records.next(fields)) {
@@ -240,7 +278,7 @@ Table read_csv(std::istream& input, const Schema* explicit_schema) {
     std::vector<Column::Storage> buffers;
     buffers.reserve(schema.size());
     for (const auto& definition : definitions) {
-        buffers.push_back(empty_buffer(definition.type));
+        buffers.push_back(empty_storage(definition.type));
     }
 
     while (records.next(fields)) {
@@ -256,12 +294,27 @@ Table read_csv(std::istream& input, const Schema* explicit_schema) {
         }
     }
 
+    if (infer && explicit_schema == nullptr) {
+        return inferred_table(schema, std::move(buffers));
+    }
     std::vector<Column> columns;
     columns.reserve(buffers.size());
     for (auto& buffer : buffers) {
         columns.emplace_back(std::move(buffer));
     }
     return Table(std::move(schema), std::move(columns));
+}
+
+Table read_csv_file(const std::filesystem::path& path, const Schema* schema, bool infer) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw Error(ErrorCode::file_open, "cannot open CSV file '" + path.string() + "'");
+    }
+    try {
+        return read_csv(input, schema, infer);
+    } catch (const Error& error) {
+        throw Error(error.code(), path.string() + ": " + error.what());
+    }
 }
 
 } // namespace stratum::detail

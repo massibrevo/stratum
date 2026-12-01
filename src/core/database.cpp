@@ -1,0 +1,337 @@
+#include "stratum/database.hpp"
+
+#include <algorithm>
+#include <array>
+#include <mutex>
+#include <numeric>
+#include <utility>
+
+#include "db/catalog.hpp"
+#include "io/csv.hpp"
+#include "sql/select.hpp"
+#include "storage/builder.hpp"
+
+namespace stratum {
+namespace {
+
+using namespace detail;
+
+QueryResult changed(std::size_t count, std::size_t scanned = 0) {
+    QueryResult result;
+    result.affected_rows = count;
+    result.metrics.rows_scanned = scanned;
+    return result;
+}
+
+[[noreturn]] void sql_error(std::string message) {
+    throw Error(ErrorCode::sql_semantic, std::move(message));
+}
+
+std::size_t column_index(const Schema& schema, std::string_view name) {
+    const auto index = schema.find(name);
+    if (!index)
+        sql_error("unknown column '" + std::string(name) + "'");
+    return *index;
+}
+
+std::vector<std::size_t> insert_columns(const Schema& schema, const Insert& insert) {
+    std::vector<std::size_t> result;
+    if (insert.columns.empty()) {
+        result.resize(schema.size());
+        std::iota(result.begin(), result.end(), std::size_t{0});
+        return result;
+    }
+    std::vector<bool> used(schema.size(), false);
+    for (const auto& name : insert.columns) {
+        const auto index = column_index(schema, name);
+        if (used[index])
+            sql_error("duplicate INSERT column '" + name + "'");
+        used[index] = true;
+        result.push_back(index);
+    }
+    return result;
+}
+
+void read_row(const Table& table, std::size_t index, std::vector<Value>& cells) {
+    for (std::size_t col = 0; col < cells.size(); ++col) {
+        cells[col] = table.column(col).value_at(index);
+    }
+}
+
+Schema schema_from_result(const QueryResult& result) {
+    using enum DataType;
+    std::vector<ColumnDefinition> definitions;
+    definitions.reserve(result.columns.size());
+    for (std::size_t index = 0; index < result.columns.size(); ++index) {
+        const auto& column = result.columns[index];
+        auto type = column.type;
+        if (!type) {
+            for (const auto& row : result.rows) {
+                const auto next = value_type(row[index]);
+                if (!next)
+                    continue;
+                if (!type || type == next) {
+                    type = next;
+                } else if ((*type == int64 && *next == double_precision) ||
+                           (*type == double_precision && *next == int64)) {
+                    type = double_precision;
+                } else {
+                    sql_error("output '" + column.name +
+                              "' has mixed types. Use CAST to choose a type");
+                }
+            }
+        }
+        definitions.push_back({column.name, type.value_or(string)});
+    }
+    return Schema(std::move(definitions));
+}
+
+class Statements {
+  public:
+    Statements(Catalog& catalog, const QueryOptions& options)
+        : catalog_(catalog), options_(options) {}
+
+    QueryResult operator()(Select query) const {
+        return execute_select(std::move(query), catalog_, options_);
+    }
+
+    QueryResult operator()(Create create) const {
+        const auto lock = catalog_.lock_writer();
+        if (catalog_.contains(create.table)) {
+            if (create.if_not_exists)
+                return changed(0);
+            sql_error("table '" + create.table + "' already exists");
+        }
+        if (create.select) {
+            const auto result = execute_select(std::move(*create.select), catalog_, {});
+            TableBuilder builder(schema_from_result(result), result.rows.size());
+            for (const auto& row : result.rows)
+                builder.append(row);
+            catalog_.put(create.table, std::move(builder).finish());
+            return changed(result.rows.size(), result.metrics.rows_scanned);
+        }
+        TableBuilder builder(Schema(std::move(create.columns)));
+        catalog_.put(create.table, std::move(builder).finish());
+        return changed(0);
+    }
+
+    QueryResult operator()(const Drop& drop) const {
+        const auto lock = catalog_.lock_writer();
+        if (!catalog_.contains(drop.table)) {
+            if (drop.if_exists)
+                return changed(0);
+            sql_error("unknown table '" + drop.table + "'");
+        }
+        catalog_.drop(drop.table);
+        return changed(0);
+    }
+
+    QueryResult operator()(Insert insert) const {
+        const auto lock = catalog_.lock_writer();
+        const auto table = catalog_.load(insert.table);
+        const auto columns = insert_columns(table->schema(), insert);
+        if (insert.select) {
+            const auto result = execute_select(std::move(*insert.select), catalog_, {});
+            if (result.columns.size() != columns.size()) {
+                sql_error("SELECT width does not match the INSERT column list");
+            }
+            TableBuilder builder(*table, result.rows.size());
+            std::vector<Value> row(table->schema().size());
+            for (const auto& selected : result.rows) {
+                for (std::size_t index = 0; index < selected.size(); ++index) {
+                    row[columns[index]] = selected[index];
+                }
+                builder.append(row);
+            }
+            if (!result.rows.empty())
+                catalog_.put(insert.table, std::move(builder).finish());
+            return changed(result.rows.size(), result.metrics.rows_scanned);
+        }
+        TableBuilder builder(*table, insert.rows.size());
+        std::vector<Value> row(table->schema().size());
+        for (auto& items : insert.rows) {
+            if (items.size() != columns.size()) {
+                sql_error("INSERT row has " + std::to_string(items.size()) + " values for " +
+                          std::to_string(columns.size()) + " columns");
+            }
+            for (std::size_t index = 0; index < items.size(); ++index) {
+                bind_expression(items[index], {});
+                row[columns[index]] = evaluate(items[index]);
+            }
+            builder.append(row);
+        }
+        catalog_.put(insert.table, std::move(builder).finish());
+        return changed(insert.rows.size());
+    }
+
+    QueryResult operator()(Update statement) const {
+        const auto lock = catalog_.lock_writer();
+        const auto table = catalog_.load(statement.table);
+        std::vector<Field> fields;
+        add_fields(fields, *table, statement.table, 0);
+        bind_where(statement.where, fields);
+
+        std::vector<std::size_t> destinations;
+        std::vector<bool> used(table->schema().size(), false);
+        for (auto& assignment : statement.assignments) {
+            const auto index = column_index(table->schema(), assignment.name);
+            if (used[index])
+                sql_error("duplicate UPDATE column '" + assignment.name + "'");
+            used[index] = true;
+            destinations.push_back(index);
+            bind_expression(assignment.value, fields);
+        }
+
+        TableBuilder builder(table->schema(), table->row_count());
+        std::vector<Value> cells(table->schema().size());
+        std::array<std::size_t, 1> position{};
+        const Row row{fields, position, {}, {}};
+        std::size_t affected = 0;
+        for (; position[0] < table->row_count(); ++position[0]) {
+            read_row(*table, position[0], cells);
+            if (!statement.where || matches(*statement.where, row)) {
+                ++affected;
+                for (std::size_t index = 0; index < destinations.size(); ++index) {
+                    cells[destinations[index]] = evaluate(statement.assignments[index].value, row);
+                }
+            }
+            builder.append(cells);
+        }
+        if (affected != 0)
+            catalog_.put(statement.table, std::move(builder).finish());
+        return changed(affected, table->row_count());
+    }
+
+    QueryResult operator()(Delete statement) const {
+        const auto lock = catalog_.lock_writer();
+        const auto table = catalog_.load(statement.table);
+        if (!statement.where) {
+            TableBuilder builder(table->schema());
+            catalog_.put(statement.table, std::move(builder).finish());
+            return changed(table->row_count());
+        }
+        std::vector<Field> fields;
+        add_fields(fields, *table, statement.table, 0);
+        bind_where(statement.where, fields);
+        TableBuilder builder(table->schema());
+        std::vector<Value> cells(table->schema().size());
+        std::array<std::size_t, 1> position{};
+        const Row row{fields, position, {}, {}};
+        std::size_t affected = 0;
+        for (; position[0] < table->row_count(); ++position[0]) {
+            if (matches(*statement.where, row)) {
+                ++affected;
+            } else {
+                read_row(*table, position[0], cells);
+                builder.append(cells);
+            }
+        }
+        if (affected != 0)
+            catalog_.put(statement.table, std::move(builder).finish());
+        return changed(affected, table->row_count());
+    }
+
+    QueryResult operator()(ShowTables) const {
+        QueryResult result;
+        result.columns.push_back({"table", DataType::string});
+        for (auto& name : catalog_.names()) {
+            if (!append(result, {std::move(name)}))
+                break;
+        }
+        return result;
+    }
+
+    QueryResult operator()(const Describe& describe) const {
+        const auto summary = catalog_.summarize(describe.table);
+        QueryResult result;
+        result.columns = {{"column", DataType::string},
+                          {"type", DataType::string},
+                          {"nullable", DataType::boolean}};
+        for (const auto& column : summary.schema.columns()) {
+            if (!append(result, {column.name, std::string(type_name(column.type)),
+                                 column.nullable ? Boolean::true_value : Boolean::false_value}))
+                break;
+        }
+        return result;
+    }
+
+  private:
+    bool append(QueryResult& result, std::vector<Value> row) const {
+        if (options_.max_rows && result.rows.size() == *options_.max_rows) {
+            result.truncated = true;
+            return false;
+        }
+        result.rows.push_back(std::move(row));
+        return true;
+    }
+
+    static void bind_where(std::optional<Expr>& where, std::span<const Field> fields) {
+        if (where) {
+            bind_expression(*where, fields);
+            require_boolean(*where);
+        }
+    }
+
+    Catalog& catalog_;
+    const QueryOptions& options_;
+};
+
+} // namespace
+
+struct Database::Impl {
+    Impl() = default;
+    explicit Impl(const std::filesystem::path& directory) : catalog(directory) {}
+
+    std::mutex mutex;
+    detail::Catalog catalog;
+};
+
+Database::Database() : impl_(std::make_unique<Impl>()) {}
+
+Database::Database(const std::filesystem::path& directory) try
+    : impl_(std::make_unique<Impl>(directory)) {
+} catch (const std::filesystem::filesystem_error& error) {
+    throw Error(ErrorCode::database_io, error.what());
+}
+
+Database::~Database() = default;
+
+QueryResult Database::execute(std::string_view sql, const QueryOptions& options) {
+    const auto start = std::chrono::steady_clock::now();
+    auto statement = detail::parse_sql(sql);
+    const std::scoped_lock lock(impl_->mutex);
+    try {
+        auto result = std::visit(Statements(impl_->catalog, options), std::move(statement));
+        result.metrics.elapsed = std::chrono::steady_clock::now() - start;
+        return result;
+    } catch (const std::filesystem::filesystem_error& error) {
+        throw Error(ErrorCode::database_io, error.what());
+    }
+}
+
+std::size_t Database::import_csv(std::string_view name, const std::filesystem::path& path,
+                                 const ImportOptions& options) {
+    if (!detail::valid_table_name(name)) {
+        sql_error("invalid table name. Use lowercase ASCII letters, digits, or underscores, "
+                  "starting with a letter or underscore");
+    }
+    if (options.schema && options.all_text) {
+        sql_error("an explicit schema cannot be combined with all-text import");
+    }
+    auto table =
+        detail::read_csv_file(path, options.schema ? &*options.schema : nullptr, !options.all_text);
+    const auto rows = table.row_count();
+    const std::scoped_lock guard(impl_->mutex);
+    try {
+        const auto lock = impl_->catalog.lock_writer();
+        if (impl_->catalog.contains(name) && !options.replace) {
+            sql_error("table '" + std::string(name) + "' already exists");
+        }
+        impl_->catalog.put(name, std::move(table));
+    } catch (const std::filesystem::filesystem_error& error) {
+        throw Error(ErrorCode::database_io, error.what());
+    }
+    return rows;
+}
+
+} // namespace stratum

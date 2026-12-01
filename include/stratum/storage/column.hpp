@@ -21,13 +21,33 @@ class Column {
     /** Creates a column that owns the supplied vector. */
     explicit Column(Storage values);
 
+    /** Takes a bitmap in which bit n is set when row n is present. */
+    Column(Storage values, std::vector<std::uint8_t> validity);
+
+    /** Copies both the values and the bitmap. */
+    Column(const Column&) = default;
+    /** Transfers ownership of the values and bitmap. */
+    Column(Column&&) noexcept = default;
+    /** Replaces values and validity together. */
+    Column& operator=(Column other) noexcept;
+
     /** Returns the logical type of the active vector. */
     [[nodiscard]] DataType type() const noexcept;
 
     /** Returns the number of values in the column. */
     [[nodiscard]] std::size_t size() const noexcept;
 
-    /** Borrows storage until this column is destroyed, moved from, or assigned to. */
+    /** Borrows the packed bitmap. An empty bitmap denotes an entirely present column. */
+    [[nodiscard]] std::span<const std::uint8_t> validity() const& noexcept { return validity_; }
+    std::span<const std::uint8_t> validity() const&& = delete;
+
+    /** Checks whether the row at this index is NULL. */
+    [[nodiscard]] bool null_at(std::size_t index) const;
+
+    /** Copies a value out of the column, including NULL. */
+    [[nodiscard]] Value value_at(std::size_t index) const;
+
+    /** Borrows storage. Check the bitmap before reading a value at a nullable position. */
     template <ColumnValue T> [[nodiscard]] std::span<const T> values() const& {
         const auto* values = std::get_if<std::vector<T>>(&data_);
         if (values == nullptr) {
@@ -42,9 +62,8 @@ class Column {
     /** Access one element with type and bounds checks. */
     template <ColumnValue T> [[nodiscard]] const T& at(std::size_t index) const& {
         const auto data = values<T>();
-        if (index >= data.size()) {
-            throw Error(ErrorCode::out_of_range,
-                        "row index " + std::to_string(index) + " is out of range");
+        if (null_at(index)) {
+            throw Error(ErrorCode::null_value, "row index " + std::to_string(index) + " is NULL");
         }
         return data[index];
     }
@@ -53,6 +72,7 @@ class Column {
 
   private:
     Storage data_;
+    std::vector<std::uint8_t> validity_;
 };
 
 } // namespace stratum

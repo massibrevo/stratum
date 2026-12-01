@@ -21,6 +21,10 @@ Table::Table(Schema schema, std::vector<Column> columns)
             throw Error(ErrorCode::invalid_table,
                         "row count mismatch for column '" + definitions[index].name + "'");
         }
+        if (!definitions[index].nullable && !columns_[index].validity().empty()) {
+            throw Error(ErrorCode::constraint,
+                        "column '" + definitions[index].name + "' does not allow NULL");
+        }
     }
 }
 

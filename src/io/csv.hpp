@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <filesystem>
 #include <istream>
 #include <string>
 #include <vector>
@@ -25,6 +26,9 @@ class CsvRecords {
     std::size_t record_number_ = 0;
 };
 
-[[nodiscard]] Table read_csv(std::istream& input, const Schema* explicit_schema = nullptr);
+[[nodiscard]] Table read_csv(std::istream& input, const Schema* explicit_schema = nullptr,
+                             bool infer = false);
+[[nodiscard]] Table read_csv_file(const std::filesystem::path& path, const Schema* schema,
+                                  bool infer = false);
 
 } // namespace stratum::detail
