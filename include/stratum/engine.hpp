@@ -5,8 +5,10 @@
 
 #include "stratum/storage/table.hpp"
 
+/** Public interfaces for the Stratum engine. */
 namespace stratum {
 
+/** Returns the build version as a view with static lifetime. */
 [[nodiscard]] std::string_view version() noexcept;
 
 /** Stateless entry point for loading self-contained in-memory tables. */

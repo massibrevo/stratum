@@ -14,12 +14,17 @@ namespace stratum {
 /** Owns a contiguous, homogeneous buffer. String payloads are owned by their elements. */
 class Column {
   public:
+    /** The concrete vectors a column can own. */
     using Storage = std::variant<std::vector<std::int64_t>, std::vector<double>,
                                  std::vector<Boolean>, std::vector<std::string>>;
 
+    /** Creates a column that owns the supplied vector. */
     explicit Column(Storage values);
 
+    /** Returns the logical type of the active vector. */
     [[nodiscard]] DataType type() const noexcept;
+
+    /** Returns the number of values in the column. */
     [[nodiscard]] std::size_t size() const noexcept;
 
     /** Borrows storage until this column is destroyed, moved from, or assigned to. */
