@@ -1,0 +1,9 @@
+#pragma once
+
+#include <string_view>
+
+namespace stratum::detail {
+
+inline constexpr std::string_view build_version = "@PROJECT_VERSION@";
+
+} // namespace stratum::detail

@@ -1,0 +1,17 @@
+name: Bug report
+description: Report incorrect behavior in Stratum
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include Stratum version, OS, architecture, and compiler.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the command or API call, a small synthetic fixture, and expected and actual behavior.
+    validations:
+      required: true

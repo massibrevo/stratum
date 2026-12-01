@@ -1,0 +1,59 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "dev",
+      "inherits": "debug",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "STRATUM_BUILD_TESTS": "ON",
+        "STRATUM_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "bench",
+      "inherits": "release",
+      "cacheVariables": { "STRATUM_BUILD_BENCHMARKS": "ON" }
+    },
+    {
+      "name": "asan",
+      "inherits": "dev",
+      "cacheVariables": { "STRATUM_SANITIZER": "address" }
+    },
+    {
+      "name": "ubsan",
+      "inherits": "dev",
+      "cacheVariables": { "STRATUM_SANITIZER": "undefined" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "bench", "configurePreset": "bench" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "ubsan", "configurePreset": "ubsan" }
+  ],
+  "testPresets": [
+    { "name": "dev", "configurePreset": "dev", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } },
+    { "name": "ubsan", "configurePreset": "ubsan", "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } }
+  ]
+}

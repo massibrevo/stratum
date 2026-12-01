@@ -1,0 +1,74 @@
+# Performance
+
+## Workloads
+
+- `csv_ingest` opens a local CSV, decodes, validates, and converts all four columns, then destroys the table. Each timed iteration processes one file. Counters report data records per second and input bytes per second, including the header bytes.
+- `amount_scan` loads a table before timing begins. Each timed iteration sums its contiguous `double` amount column in row order. Counters report values per second and logical bytes scanned at eight bytes per value. This is a storage-access benchmark.
+
+Each timer measures single-threaded elapsed time through Google Benchmark. File ingestion repeatedly visits the same file with no cache purge. Fresh-process timing and resident memory are collected separately. Neither setup controls the operating system's file cache. [Google Benchmark user guide](https://github.com/google/benchmark/blob/v1.9.1/docs/user_guide.md)
+
+## Reproduce
+
+Build the Release benchmark preset, then generate the four synthetic datasets with Python 3. Inputs contain one header and four columns in the transactions schema. The generator uses seed 42, sequential transaction IDs, five country names, decimal amounts with two fractional digits, and years 2023 through 2026.
+
+```sh
+cmake --preset bench
+cmake --build --preset bench
+for rows in 1000 100000 1000000 10000000; do
+  file="datasets/generated/transactions-$rows.csv"
+  python3 scripts/generate_transactions.py --rows "$rows" --seed 42 --output "$file"
+done
+for rows in 1000 100000 1000000 10000000; do
+  cat "datasets/generated/transactions-$rows.csv" > /dev/null
+done
+build/bench/stratum_bench \
+  --csv=datasets/generated/transactions-1000.csv \
+  --csv=datasets/generated/transactions-100000.csv \
+  --csv=datasets/generated/transactions-1000000.csv \
+  --csv=datasets/generated/transactions-10000000.csv \
+  --benchmark_min_time=0.15s --benchmark_repetitions=3 \
+  --benchmark_out=build/bench/results.json --benchmark_out_format=json
+```
+
+For fresh-process measurements, launch one Python process per file. This example reports elapsed seconds and peak child RSS. The raw `ru_maxrss` unit is bytes on macOS and KiB on Linux.
+
+```sh
+schema=transaction_id:int64,country:string,amount:double,year:int64
+for rows in 1000 100000 1000000 10000000; do
+  python3 - build/bench/stratum inspect "datasets/generated/transactions-$rows.csv" --schema "$schema" <<'PY'
+import resource
+import subprocess
+import sys
+import time
+
+start = time.perf_counter()
+subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, check=True)
+print(sys.argv[3], time.perf_counter() - start,
+      resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+PY
+done
+```
+
+## Baseline measured on 2026-12-01
+
+Apple M3 Pro, arm64, 18 GB RAM, macOS 27.2 (26B123). Apple Clang 21.0.0 (clang-2100.3.34.2), macOS 14 deployment target, Release, CMake 3.31.6, Ninja 1.13.0, Google Benchmark 1.9.1, and Python 3.15.2. Measurements use the reproduction configuration above. Google Benchmark could not determine CPU frequency or set thread affinity on this host. The hardware identification comes from macOS System Information.
+
+The first table reports median elapsed time and throughput over three repetitions. Iteration counts are per repetition. MiB and GiB use powers of 1024.
+
+| Rows | File bytes | Ingest iterations | Ingest time | Million rows/s | CSV MiB/s | Scan iterations | Scan time | Column GiB/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 24,059 | 575 | 0.375 ms | 2.67 | 61.2 | 292,057 | 0.741 µs | 10.06 |
+| 100,000 | 2,597,334 | 6 | 37.6 ms | 2.66 | 65.8 | 2,663 | 81.0 µs | 9.20 |
+| 1,000,000 | 26,978,368 | 1 | 387 ms | 2.58 | 66.5 | 258 | 0.791 ms | 9.42 |
+| 10,000,000 | 279,783,733 | 1 | 3.83 s | 2.61 | 69.7 | 28 | 7.38 ms | 10.10 |
+
+Each memory observation below comes from one fresh CLI process with stdout redirected. It includes process startup and all typed buffers. Operating system cache state was uncontrolled.
+
+| Rows | Fresh-process elapsed | Peak RSS |
+| ---: | ---: | ---: |
+| 1,000 | 4.66 ms | 1.9 MiB |
+| 100,000 | 42.0 ms | 9.0 MiB |
+| 1,000,000 | 398 ms | 80.2 MiB |
+| 10,000,000 | 4.30 s | 843.9 MiB |
+
+Allocation counts and controlled cold-cache measurements are pending. Query latency and worker scaling are future workloads.

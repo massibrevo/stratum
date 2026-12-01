@@ -1,0 +1,8 @@
+Checks: '-*,bugprone-*,performance-*,portability-*,modernize-use-override,modernize-use-nullptr,readability-identifier-naming'
+HeaderFilterRegex: '[/\\](include[/\\]stratum|src[/\\]io)[/\\]'
+CheckOptions:
+  readability-identifier-naming.ClassCase: CamelCase
+  readability-identifier-naming.FunctionCase: lower_case
+  readability-identifier-naming.ParameterCase: lower_case
+  readability-identifier-naming.PrivateMemberCase: lower_case
+  readability-identifier-naming.PrivateMemberSuffix: '_'
