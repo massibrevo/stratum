@@ -21,7 +21,7 @@ def main():
 
         def run(*args, check=True):
             return subprocess.run([cli, *args, "--db", database], check=check,
-                                  capture_output=True, text=True, timeout=5)
+                                  capture_output=True, text=True, timeout=5, cwd=root)
 
         run("sql", "CREATE TABLE events (id INT64)")
         run("sql", "INSERT INTO events VALUES (1)")
@@ -73,7 +73,7 @@ def main():
         assert count() == "2", "a recovered writer did not commit"
         run("verify")
         backup = root / "backup"
-        run("backup", backup)
+        run("backup", "backup")
         assert len(list((backup / ".stratum-segments").glob("*.blk"))) == 2, "backup included orphaned blocks"
         subprocess.run([cli, "verify", "--db", backup], check=True, timeout=5)
     return 0

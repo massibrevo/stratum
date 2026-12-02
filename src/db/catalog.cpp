@@ -365,7 +365,7 @@ void Catalog::backup(const std::filesystem::path& destination) const {
         throw Error(ErrorCode::database_io,
                     "backup requires a persistent database and a destination");
     const auto lock = lock_writer();
-    const auto target = std::filesystem::weakly_canonical(destination);
+    const auto target = std::filesystem::weakly_canonical(std::filesystem::absolute(destination));
     const auto relative = target.lexically_relative(std::filesystem::canonical(directory_));
     if ((!relative.empty() && *relative.begin() != "..") ||
         std::filesystem::exists(std::filesystem::symlink_status(destination)))
