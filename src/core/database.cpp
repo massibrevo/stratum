@@ -135,16 +135,16 @@ class Statements {
 
     QueryResult operator()(Insert insert) const {
         const auto lock = catalog_.lock_writer();
-        const auto table = catalog_.load(insert.table);
-        const auto columns = insert_columns(table->schema(), insert);
+        const Schema schema = catalog_.open_scan(insert.table)->schema();
+        const auto columns = insert_columns(schema, insert);
         if (insert.select) {
             const auto result =
                 execute_select(std::move(*insert.select), catalog_, source_options());
             if (result.columns.size() != columns.size()) {
                 sql_error("SELECT width does not match the INSERT column list");
             }
-            TableBuilder builder(*table, result.rows.size());
-            std::vector<Value> row(table->schema().size());
+            TableBuilder builder(schema, result.rows.size());
+            std::vector<Value> row(schema.size());
             for (const auto& selected : result.rows) {
                 for (std::size_t index = 0; index < selected.size(); ++index) {
                     row[columns[index]] = selected[index];
@@ -152,11 +152,11 @@ class Statements {
                 builder.append(row);
             }
             if (!result.rows.empty())
-                catalog_.put(insert.table, std::move(builder).finish());
+                catalog_.append(insert.table, std::move(builder).finish());
             return changed(result.rows.size(), result.metrics);
         }
-        TableBuilder builder(*table, insert.rows.size());
-        std::vector<Value> row(table->schema().size());
+        TableBuilder builder(schema, insert.rows.size());
+        std::vector<Value> row(schema.size());
         for (auto& items : insert.rows) {
             if (items.size() != columns.size()) {
                 sql_error("INSERT row has " + std::to_string(items.size()) + " values for " +
@@ -168,7 +168,7 @@ class Statements {
             }
             builder.append(row);
         }
-        catalog_.put(insert.table, std::move(builder).finish());
+        catalog_.append(insert.table, std::move(builder).finish());
         return changed(insert.rows.size());
     }
 
@@ -276,7 +276,9 @@ class Statements {
 
   private:
     [[nodiscard]] QueryOptions source_options() const {
-        return {.max_scan_rows = options_.max_scan_rows};
+        auto source = options_;
+        source.max_rows.reset();
+        return source;
     }
 
     void require_scan_budget(std::size_t rows) const {
@@ -326,6 +328,8 @@ Database::Database(const std::filesystem::path& directory) try
 Database::~Database() = default;
 
 QueryResult Database::execute(std::string_view sql, const QueryOptions& options) {
+    if (options.threads == 0 || options.threads > 32)
+        throw Error(ErrorCode::resource_limit, "query threads must be between 1 and 32");
     const auto start = std::chrono::steady_clock::now();
     auto statement = detail::parse_sql(sql);
     const std::scoped_lock lock(impl_->mutex);
@@ -347,20 +351,62 @@ std::size_t Database::import_csv(std::string_view name, const std::filesystem::p
     if (options.schema && options.all_text) {
         sql_error("an explicit schema cannot be combined with all-text import");
     }
-    auto table =
-        detail::read_csv_file(path, options.schema ? &*options.schema : nullptr, !options.all_text);
-    const auto rows = table.row_count();
+    if (options.append && (options.replace || options.all_text))
+        sql_error("append cannot be combined with replace or all-text import");
     const std::scoped_lock guard(impl_->mutex);
     try {
-        const auto lock = impl_->catalog.lock_writer();
-        if (impl_->catalog.contains(name) && !options.replace) {
+        auto& catalog = impl_->catalog;
+        const auto lock = catalog.lock_writer();
+        const auto exists = catalog.contains(name);
+        if (exists && !options.replace && !options.append)
             sql_error("table '" + std::string(name) + "' already exists");
+        if (!exists && options.append)
+            sql_error("unknown table '" + std::string(name) + "'");
+        if (!catalog.persistent() && !options.append) {
+            auto table = detail::read_csv_file(path, options.schema ? &*options.schema : nullptr,
+                                               !options.all_text);
+            const auto rows = table.row_count();
+            catalog.put(name, std::move(table));
+            return rows;
         }
-        impl_->catalog.put(name, std::move(table));
+        std::optional<Schema> schema = options.schema;
+        if (options.append) {
+            const auto prior = catalog.open_scan(name);
+            if (schema && !detail::same_schema(prior->schema(), *schema))
+                throw Error(ErrorCode::schema_mismatch, "append uses the table's existing schema");
+            schema = prior->schema();
+        }
+        std::size_t rows = 0;
+        catalog.put_chunks(name, options.append, [&](const detail::ChunkConsumer& consume) {
+            rows = detail::read_csv_chunks(path, schema ? &*schema : nullptr, !options.all_text,
+                                           options.append, consume);
+        });
+        return rows;
     } catch (const std::filesystem::filesystem_error& error) {
         throw Error(ErrorCode::database_io, error.what());
     }
-    return rows;
+}
+
+bool Database::migrate(std::string_view table) try {
+    const std::scoped_lock guard(impl_->mutex);
+    return impl_->catalog.migrate(table);
+} catch (const std::filesystem::filesystem_error& error) {
+    throw Error(ErrorCode::database_io, error.what());
+}
+
+void Database::verify() try {
+    const std::scoped_lock guard(impl_->mutex);
+    const auto writer = impl_->catalog.lock_writer();
+    impl_->catalog.verify();
+} catch (const std::filesystem::filesystem_error& error) {
+    throw Error(ErrorCode::database_io, error.what());
+}
+
+void Database::backup(const std::filesystem::path& destination) try {
+    const std::scoped_lock guard(impl_->mutex);
+    impl_->catalog.backup(destination);
+} catch (const std::filesystem::filesystem_error& error) {
+    throw Error(ErrorCode::database_io, error.what());
 }
 
 } // namespace stratum

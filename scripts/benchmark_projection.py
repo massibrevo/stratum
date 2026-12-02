@@ -36,8 +36,14 @@ def measure(binary, writer, directory, source, runs, expected_format):
                    check=True, stdout=subprocess.DEVNULL)
     snapshot = directory / "wide.stbl"
     with snapshot.open("rb") as file:
-        signature = file.read(8)
-    if signature != b"STRATUM" + bytes([expected_format]):
+        signature = file.read(19)
+    if signature.startswith(b"STRATUM SEGMENTS 1\n"):
+        actual_format = 3
+    elif signature.startswith(b"STRATUM") and len(signature) > 7:
+        actual_format = signature[7]
+    else:
+        raise RuntimeError(f"{writer} produced an unrecognized snapshot")
+    if expected_format is not None and actual_format != expected_format:
         raise RuntimeError(f"{writer} did not write snapshot format {expected_format}")
     command = [binary, "sql", "--db", directory, "--json", SQL]
     wall = []
@@ -57,7 +63,9 @@ def measure(binary, writer, directory, source, runs, expected_format):
         answer = result["rows"]
     if len(set(readings)) != 1:
         raise RuntimeError("logical byte count changed between repetitions")
-    return {"format": expected_format, "snapshotBytes": snapshot.stat().st_size,
+    snapshot_bytes = snapshot.stat().st_size
+    snapshot_bytes += sum(file.stat().st_size for file in (directory / ".stratum-segments").glob("*.blk"))
+    return {"format": actual_format, "snapshotBytes": snapshot_bytes,
             "logicalBytesRead": readings[0], "rowsScanned": result["metrics"]["rowsScanned"],
             "medianEngineMs": statistics.median(engine), "medianCliMs": statistics.median(wall),
             "result": answer}
@@ -66,7 +74,7 @@ def measure(binary, writer, directory, source, runs, expected_format):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="Stratum v0.3.0 or newer")
-    parser.add_argument("--legacy-binary", type=Path, help="Stratum v0.2.0 for writing version 1")
+    parser.add_argument("--legacy-binary", type=Path, help="Stratum v0.2.0 or v0.3.0 for writing legacy files")
     parser.add_argument("--rows", type=int, default=100_000)
     parser.add_argument("--payload-bytes", type=int, default=512)
     parser.add_argument("--runs", type=int, default=5)
@@ -83,11 +91,11 @@ def main():
                   "binarySha256": hash_file(binary), "inputSha256": hash_file(data),
                   "rows": args.rows, "payloadBytesPerRow": args.payload_bytes,
                   "inputBytes": data.stat().st_size, "runs": args.runs, "sql": SQL,
-                  "indexed": measure(binary, binary, root / "indexed", data, args.runs, 2)}
+                  "indexed": measure(binary, binary, root / "indexed", data, args.runs, None)}
         if args.legacy_binary:
             legacy = args.legacy_binary.resolve()
             output["legacyWriterVersion"] = subprocess.check_output([legacy, "--version"], text=True).strip()
-            output["legacy"] = measure(binary, legacy, root / "legacy", data, args.runs, 1)
+            output["legacy"] = measure(binary, legacy, root / "legacy", data, args.runs, None)
             if output["legacy"]["result"] != output["indexed"]["result"]:
                 raise RuntimeError("legacy and indexed results differ")
     print(json.dumps(output, indent=2))

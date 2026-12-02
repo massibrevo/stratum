@@ -23,6 +23,8 @@ struct Arguments {
     bool directory_set = false;
     bool json = false;
     bool csv = false;
+    bool temp_set = false;
+    bool threads_set = false;
     QueryOptions query;
     ImportOptions import;
     std::optional<std::string_view> statement;
@@ -50,12 +52,26 @@ Arguments parse(std::span<char*> args, bool is_import) {
             result.import.schema = parse_schema(take_value(args, index));
         } else if (is_import && arg == "--replace" && !result.import.replace) {
             result.import.replace = true;
+        } else if (is_import && arg == "--append" && !result.import.append) {
+            result.import.append = true;
         } else if (is_import && arg == "--text" && !result.import.all_text) {
             result.import.all_text = true;
         } else if (!is_import && arg == "--max-rows" && !result.query.max_rows) {
             result.query.max_rows = parse_limit(take_value(args, index), arg);
         } else if (!is_import && arg == "--max-scan-rows" && !result.query.max_scan_rows) {
             result.query.max_scan_rows = parse_limit(take_value(args, index), arg);
+        } else if (!is_import && arg == "--max-memory-bytes" && !result.query.max_memory_bytes) {
+            result.query.max_memory_bytes = parse_limit(take_value(args, index), arg);
+        } else if (!is_import && arg == "--max-temp-bytes" && !result.temp_set) {
+            result.query.max_temp_bytes = parse_limit(take_value(args, index), arg);
+            result.temp_set = true;
+        } else if (!is_import && arg == "--temp-dir" && result.query.temp_directory.empty()) {
+            result.query.temp_directory = take_value(args, index);
+            if (result.query.temp_directory.empty())
+                throw std::invalid_argument("--temp-dir requires a nonempty directory");
+        } else if (!is_import && arg == "--threads" && !result.threads_set) {
+            result.query.threads = parse_limit(take_value(args, index), arg);
+            result.threads_set = true;
         } else if (!is_import && !result.statement && (arg == "--" || !arg.starts_with("--"))) {
             result.statement = arg == "--" ? take_value(args, index) : arg;
         } else {
@@ -69,6 +85,8 @@ Arguments parse(std::span<char*> args, bool is_import) {
     if (result.import.all_text && result.import.schema) {
         throw std::invalid_argument("--text and --schema cannot be combined");
     }
+    if (result.import.append && (result.import.replace || result.import.all_text))
+        throw std::invalid_argument("--append cannot be combined with --replace or --text");
     return result;
 }
 
@@ -197,7 +215,10 @@ void json_result(const QueryResult& result) {
     std::cout << ",\"truncated\":" << (result.truncated ? "true" : "false")
               << ",\"metrics\":{\"rowsScanned\":" << result.metrics.rows_scanned
               << ",\"storageBytesRead\":" << result.metrics.storage_bytes_read
-              << ",\"elapsedMs\":" << elapsed << "}}\n";
+              << ",\"blocksSkipped\":" << result.metrics.blocks_skipped
+              << ",\"spillBytesWritten\":" << result.metrics.spill_bytes_written
+              << ",\"scanWorkers\":" << result.metrics.scan_workers << ",\"elapsedMs\":" << elapsed
+              << "}}\n";
 }
 
 void text_result(const QueryResult& result) {
@@ -262,7 +283,35 @@ void csv_result(const QueryResult& result) {
 
 } // namespace
 
+void run_database_admin(std::string_view command, std::span<char*> args) {
+    const bool target_needed = command != "verify";
+    const auto offset = static_cast<std::size_t>(target_needed);
+    if ((args.size() != offset && args.size() != offset + 2) ||
+        (args.size() > offset && std::string_view(args[offset]) != "--db"))
+        throw std::invalid_argument("expected " + std::string(command) +
+                                    (target_needed ? " TARGET" : "") + " [--db PATH]");
+    const std::filesystem::path directory =
+        args.size() > offset ? args[offset + 1] : "stratum-data";
+    if (!std::filesystem::is_regular_file(directory / "stratum.meta"))
+        throw Error(ErrorCode::database_io, "expected an existing Stratum database");
+    Database database(directory);
+    if (command == "verify") {
+        database.verify();
+        std::cout << "Database verified\n";
+    } else if (command == "backup") {
+        database.backup(args[0]);
+        std::cout << "Backup verified and saved\n";
+    } else {
+        std::cout << (database.migrate(args[0]) ? "Table migrated\n"
+                                                : "Table already uses blocks\n");
+    }
+}
+
 void run_database(std::string_view command, std::span<char*> args) {
+    if (command == "backup" || command == "verify" || command == "migrate") {
+        run_database_admin(command, args);
+        return;
+    }
     const bool importing = command == "import";
     if (importing && args.size() < 2) {
         throw std::invalid_argument("import requires TABLE and FILE");

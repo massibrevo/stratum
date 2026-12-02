@@ -10,4 +10,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - run: python3 scripts/container_smoke.py
+      - run: docker build --tag stratum:ci .
+      - run: python3 scripts/container_smoke.py --image stratum:ci
+      - name: Query more data than fits in container RAM
+        run: |
+          validation=$(mktemp -d)
+          trap 'rm -rf -- "$validation"' EXIT
+          python3 scripts/verify_block_scaling.py --generate "$validation/events.csv"
+          docker run --rm --memory=64m --memory-swap=64m --cpus=2 --read-only --network none \
+            --user "$(id -u):$(id -g)" -v "$validation:/validation" \
+            -v "$PWD/scripts/verify_block_scaling.py:/opt/verify_block_scaling.py:ro" \
+            stratum:ci python3 /opt/verify_block_scaling.py \
+            --binary /usr/local/bin/stratum --scratch /validation --input /validation/events.csv

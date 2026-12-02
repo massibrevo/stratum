@@ -15,6 +15,14 @@ services:
       - "${STRATUM_MAX_CONCURRENT:-2}"
       - --query-scan-limit
       - "${STRATUM_SCAN_LIMIT:-10000000}"
+      - --query-memory-bytes
+      - "${STRATUM_QUERY_MEMORY:-268435456}"
+      - --query-temp-bytes
+      - "${STRATUM_QUERY_TEMP:-1073741824}"
+      - --query-temp-dir
+      - /data/.query-tmp
+      - --query-threads
+      - "${STRATUM_QUERY_THREADS:-1}"
     ports:
       - "127.0.0.1:${STRATUM_PORT:-8675}:${STRATUM_PORT:-8675}"
     volumes:

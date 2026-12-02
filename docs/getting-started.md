@@ -27,7 +27,7 @@ build/release/stratum import orders datasets/transactions.csv --db stratum-data 
   --schema transaction_id:int64,country:string,amount:double,year:int64
 ```
 
-A successful import creates one table. Replacing an existing table requires `--replace`. Save or back up a running database by closing writers before copying its entire directory. Any path passed to `--db` must be a Stratum database directory, a new directory, or an empty directory.
+A successful import creates one table. Use `--replace` to replace it or `--append` to add rows using its existing schema. Persistent imports with type inference make two passes through a seekable input. Supply a schema for a single-pass import. Use `stratum backup` to copy a consistent database while readers continue. [Backup and migration guide](storage-recovery.md)
 
 `sql` reads one statement from standard input when no statement argument is given. Use `--max-rows N` to cap returned rows independently of SQL `LIMIT`, and `--max-scan-rows N` to cap row visits across the statement. Use `--csv` to export query results. With `--json`, columns include a static type when known, cells use JSON types, and INT64 cells use decimal strings to preserve their full precision in browser clients. JSON results also report elapsed time, rows scanned, logical snapshot bytes read by query operators, affected rows, and whether the result was truncated.
 

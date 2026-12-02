@@ -1,5 +1,7 @@
 #include "sql/expression.hpp"
 
+#include "db/catalog.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -652,6 +654,8 @@ void bind_grouped(Expr& expr, std::span<const Expr> grouping) {
 Value Field::read(std::size_t row) const {
     if (row == missing_row)
         return {};
+    if (scan)
+        return scan->value(index, row);
     return column ? column->value_at(row) : (*materialized)[row][index];
 }
 

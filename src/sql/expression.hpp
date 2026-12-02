@@ -9,6 +9,8 @@
 
 namespace stratum::detail {
 
+class TableScan;
+
 struct Field {
     std::string name;
     std::string qualifier;
@@ -17,6 +19,8 @@ struct Field {
     std::optional<DataType> type;
     const Column* column = nullptr;
     const std::vector<std::vector<Value>>* materialized = nullptr;
+
+    const TableScan* scan = nullptr;
 
     [[nodiscard]] Value read(std::size_t row) const;
 };
