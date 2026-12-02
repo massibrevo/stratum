@@ -16,8 +16,9 @@ jobs:
         run: |
           validation=$(mktemp -d)
           trap 'rm -rf -- "$validation"' EXIT
+          python3 scripts/verify_block_scaling.py --generate "$validation/events.csv"
           docker run --rm --memory=64m --memory-swap=64m --cpus=2 --read-only --network none \
             --user "$(id -u):$(id -g)" -v "$validation:/validation" \
             -v "$PWD/scripts/verify_block_scaling.py:/opt/verify_block_scaling.py:ro" \
             stratum:ci python3 /opt/verify_block_scaling.py \
-            --binary /usr/local/bin/stratum --scratch /validation
+            --binary /usr/local/bin/stratum --scratch /validation --input /validation/events.csv

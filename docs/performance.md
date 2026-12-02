@@ -134,11 +134,12 @@ The scale test generates 192,000 rows with a 768-byte text field, about 149 MB o
 docker build --tag stratum:scale-test .
 validation=$(mktemp -d)
 trap 'rm -rf -- "$validation"' EXIT
+python3 scripts/verify_block_scaling.py --generate "$validation/events.csv"
 docker run --rm --memory=64m --memory-swap=64m --cpus=2 --read-only --network none \
   --user "$(id -u):$(id -g)" -v "$validation:/validation" \
   -v "$PWD/scripts/verify_block_scaling.py:/opt/verify_block_scaling.py:ro" \
   stratum:scale-test python3 /opt/verify_block_scaling.py \
-  --binary /usr/local/bin/stratum --scratch /validation
+  --binary /usr/local/bin/stratum --scratch /validation --input /validation/events.csv
 ```
 
 In the Linux arm64 run, the full scan consumed 148,999,773 logical snapshot bytes. The filtered count skipped 23 blocks, visited 97,792 rows, and consumed 787,786 logical snapshot bytes. The external sort wrote data to disk, returned the same rows as the in-memory sort, and cleaned up its temporary files.
