@@ -73,4 +73,6 @@ Columns are nullable unless marked `NOT NULL`. Omitted INSERT columns receive NU
 
 `CREATE TABLE ... AS WITH ... SELECT ...` and `INSERT INTO ... WITH ... SELECT ...` accept the same SELECT syntax. Use `--max-scan-rows N` to stop a statement when it exceeds its row-visit budget. This includes rows visited in nested SELECTs and join processing. Exceeding the budget leaves pending table changes uncommitted.
 
+Use `--max-memory-bytes N` to bound major SELECT buffers and `--max-temp-bytes N` to cap live scratch space. A temporary limit of zero disables disk-backed execution. `--temp-dir PATH` selects the filesystem for scratch. `ORDER BY` and equality hash joins can use disk under a memory limit. Use `--threads N` to opt into parallel single-table filtered `COUNT(*)` on block tables. The JSON metrics include `blocksSkipped`, `spillBytesWritten`, and `scanWorkers`.
+
 Recursive CTEs, scalar and correlated subqueries, set operators, window functions, date types, secondary indexes, ALTER TABLE, and multi-statement transactions are future work. For execution limits and persistence semantics, see [database internals](internals/database.md).

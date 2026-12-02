@@ -1,7 +1,11 @@
 #include "sql/select.hpp"
 
+#include "sql/spill.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -23,7 +27,6 @@ using JoinIndex = std::unordered_map<Value, std::vector<std::size_t>, ValueHash,
 
 struct JoinPlan {
     std::optional<std::pair<std::size_t, std::size_t>> slots;
-    JoinIndex index;
 };
 
 struct PreparedSelect;
@@ -64,6 +67,13 @@ struct QueryContext {
     std::optional<std::size_t> max_scan_rows;
     Scope physical_tables;
     QueryMetrics metrics;
+    const QueryOptions& options;
+    std::optional<std::size_t> scan_memory;
+    QueryResources resources;
+
+    QueryContext(const Catalog& source, const QueryOptions& limits)
+        : catalog(source), max_scan_rows(limits.max_scan_rows), options(limits),
+          resources(limits, metrics) {}
 
     void visit_rows(std::size_t count) {
         const auto cap = max_scan_rows.value_or(std::numeric_limits<std::size_t>::max());
@@ -351,6 +361,8 @@ std::string source_summary(const Plan& plan, std::size_t index) {
     auto summary = source.name + " (" + std::to_string(source.scan->row_count()) + " rows, " +
                    std::to_string(selected) + "/" + std::to_string(source.columns.size()) +
                    " columns";
+    if (const auto* segmented = source.scan->segmented())
+        summary += ", " + std::to_string(segmented->manifest().blocks.size()) + " blocks";
     if (source.scan->on_disk() && !source.scan->projected_disk_reads() && selected > 0) {
         summary += ", legacy full payload read";
     }
@@ -402,11 +414,94 @@ void describe_plan(const PreparedSelect& prepared, std::vector<std::vector<Value
         append("Limit " + std::to_string(*query.limit));
 }
 
+struct RangeFilter {
+    std::size_t column;
+    Operation op;
+    DataType type;
+    Value literal;
+
+    [[nodiscard]] bool may_match(const Segment& block) const {
+        const auto& stats = block.ranges[column];
+        if (!stats)
+            return true;
+        const auto low = compare(decode_bound(type, stats->min), literal);
+        const auto high = compare(decode_bound(type, stats->max), literal);
+        switch (op) {
+        case equal:
+            return low <= 0 && high >= 0;
+        case not_equal:
+            return low != 0 || high != 0;
+        case less:
+            return low < 0;
+        case less_equal:
+            return low <= 0;
+        case greater:
+            return high > 0;
+        case greater_equal:
+            return high >= 0;
+        default:
+            return true;
+        }
+    }
+};
+
+bool range_filters(const Expr& expr, const Plan& plan, std::vector<RangeFilter>& result) {
+    if (expr.operation == and_)
+        return range_filters(expr.args[0], plan, result) &&
+               range_filters(expr.args[1], plan, result);
+    auto op = expr.operation;
+    if (op != equal && op != not_equal && op != less && op != less_equal && op != greater &&
+        op != greater_equal)
+        return false;
+    const auto* field = &expr.args[0];
+    const auto* literal = &expr.args[1];
+    if (literal->kind == ExprKind::column_slot) {
+        std::swap(field, literal);
+        switch (op) {
+        case less:
+            op = greater;
+            break;
+        case less_equal:
+            op = greater_equal;
+            break;
+        case greater:
+            op = less;
+            break;
+        case greater_equal:
+            op = less_equal;
+            break;
+        default:
+            break;
+        }
+    }
+    const auto numeric = [](std::optional<DataType> type) {
+        return type == DataType::int64 || type == DataType::double_precision;
+    };
+    if (field->kind != ExprKind::column_slot || !numeric(field->type) ||
+        literal->kind != ExprKind::literal || !numeric(value_type(literal->literal)))
+        return false;
+    result.push_back({plan.fields[field->slot].index, op, *field->type, literal->literal});
+    return true;
+}
+
+std::vector<RangeFilter> scan_filters(const Select& query, const Plan& plan) {
+    std::vector<RangeFilter> filters;
+    if (query.where && query.joins.empty() && !range_filters(*query.where, plan, filters))
+        filters.clear(); // Expressions with potential evaluation errors retain normal traversal.
+    return filters;
+}
+
+bool skip_block(const Segment& block, const std::vector<RangeFilter>& filters) {
+    return std::ranges::any_of(filters,
+                               [&](const auto& filter) { return !filter.may_match(block); });
+}
+
 class Scanner {
   public:
     Scanner(Plan& plan, const Select& query, QueryContext& context)
         : plan_(plan), query_(query), context_(context),
-          positions_(plan.sources.size(), missing_row) {}
+          positions_(plan.sources.size(), missing_row), indexes_(plan.joins.size()),
+          index_memory_(context.resources) {}
 
     template <typename Consumer> void run(Consumer&& consume) {
         build_indexes();
@@ -415,27 +510,66 @@ class Scanner {
             visit(0, row, consume);
             return;
         }
-        for (std::size_t index = 0; index < plan_.sources[0]->row_count(); ++index) {
-            context_.visit_rows(1);
-            positions_[0] = index;
-            if (!visit(1, row, consume))
+        const auto visit_range = [&](std::size_t first, std::size_t end) {
+            for (auto index = first; index < end; ++index) {
+                context_.visit_rows(1);
+                positions_[0] = index;
+                if (!visit(1, row, consume))
+                    return false;
+            }
+            return true;
+        };
+        const auto& relation = *plan_.sources[0];
+        const auto* segmented = relation.scan ? relation.scan->segmented() : nullptr;
+        if (!segmented) {
+            (void)visit_range(0, relation.row_count());
+            return;
+        }
+        const auto filters = scan_filters(query_, plan_);
+        std::size_t first = 0;
+        for (const auto& block : segmented->manifest().blocks) {
+            if (skip_block(block, filters))
+                ++context_.metrics.blocks_skipped;
+            else if (!visit_range(first, block.end))
                 break;
+            first = block.end;
         }
     }
 
   private:
+    struct RuntimeIndex {
+        JoinIndex keys;
+        std::unique_ptr<DiskJoin> disk;
+    };
+
     void build_indexes() {
-        for (auto& join : plan_.joins) {
+        for (std::size_t source = 0; source < plan_.joins.size(); ++source) {
+            const auto& join = plan_.joins[source];
             if (!join.slots)
                 continue;
             const auto& field = plan_.fields[join.slots->second];
             const auto rows = plan_.sources[field.source]->row_count();
             context_.visit_rows(rows);
-            for (std::size_t index = 0; index < rows; ++index) {
-                auto key = field.read(index);
-                if (!stratum::is_null(key)) {
-                    join.index[std::move(key)].push_back(index);
+            auto& index = indexes_[source];
+            // Leave memory for projection and aggregation even when the join could fill the budget.
+            if (context_.resources.bounded() && rows != 0 &&
+                (field.type == DataType::string ||
+                 rows > context_.resources.available() / 4 / 128)) {
+                index.disk = std::make_unique<DiskJoin>(context_.resources, rows);
+                // Prepending from the tail preserves the right side's encounter order.
+                for (auto row = rows; row != 0; --row) {
+                    const auto key = field.read(row - 1);
+                    if (!stratum::is_null(key))
+                        index.disk->insert(ValueHash{}(key), row - 1);
                 }
+                continue;
+            }
+            if (context_.resources.bounded())
+                index_memory_.add(rows * 128);
+            for (std::size_t row = 0; row < rows; ++row) {
+                auto key = field.read(row);
+                if (!stratum::is_null(key))
+                    index.keys[std::move(key)].push_back(row);
             }
         }
     }
@@ -450,13 +584,22 @@ class Scanner {
         if (plan.slots) {
             const auto key = row.read(plan.slots->first);
             if (!stratum::is_null(key)) {
-                const auto found = plan.index.find(key);
-                if (found != plan.index.end()) {
+                auto& index = indexes_[source - 1];
+                const auto next = [&](std::size_t item) {
                     seen = true;
-                    for (const auto index : found->second) {
-                        context_.visit_rows(1);
-                        positions_[source] = index;
-                        if (!visit(source + 1, row, consume))
+                    context_.visit_rows(1);
+                    positions_[source] = item;
+                    return visit(source + 1, row, consume);
+                };
+                if (index.disk) {
+                    const auto& field = plan_.fields[plan.slots->second];
+                    if (!index.disk->probe(ValueHash{}(key), [&](std::size_t item) {
+                            return !ValueEqual{}(key, field.read(item)) || next(item);
+                        }))
+                        return false;
+                } else if (const auto found = index.keys.find(key); found != index.keys.end()) {
+                    for (const auto item : found->second) {
+                        if (!next(item))
                             return false;
                     }
                 }
@@ -483,6 +626,8 @@ class Scanner {
     const Select& query_;
     QueryContext& context_;
     std::vector<std::size_t> positions_;
+    std::vector<RuntimeIndex> indexes_;
+    MemoryCharge index_memory_;
 };
 
 struct AggregateState {
@@ -491,9 +636,10 @@ struct AggregateState {
     long double real_total = 0;
     std::int64_t integer_total = 0;
     bool real = false;
+    std::size_t retained_value = 0;
     std::unique_ptr<std::unordered_set<Value, ValueHash, ValueEqual>> distinct_values;
 
-    void consume(const Aggregate& aggregate, const Row& row) {
+    void consume(const Aggregate& aggregate, const Row& row, MemoryCharge& memory) {
         if (!aggregate.input) {
             seen = checked_add(seen, 1);
             return;
@@ -506,8 +652,10 @@ struct AggregateState {
                 distinct_values =
                     std::make_unique<std::unordered_set<Value, ValueHash, ValueEqual>>();
             }
-            if (!distinct_values->insert(item).second)
+            if (distinct_values->contains(item))
                 return;
+            memory.add(row_memory(std::span(&item, 1)) + 48);
+            distinct_values->insert(item);
         }
         seen = checked_add(seen, 1);
         switch (aggregate.operation) {
@@ -517,6 +665,11 @@ struct AggregateState {
         case max:
             if (seen == 1 || (aggregate.operation == min ? compare(item, value) < 0
                                                          : compare(item, value) > 0)) {
+                const auto bytes = row_memory(std::span(&item, 1));
+                if (bytes > retained_value) {
+                    memory.add(bytes - retained_value);
+                    retained_value = bytes;
+                }
                 value = std::move(item);
             }
             return;
@@ -565,16 +718,15 @@ struct Group {
     std::vector<AggregateState> states;
 };
 
-struct Candidate {
-    std::vector<Value> values;
-    std::vector<Value> sort_keys;
-    std::size_t ordinal = 0;
-};
-
 class Results {
   public:
-    Results(const Select& query, const QueryOptions& options, QueryResult& result)
-        : query_(query), result_(result), limit_(query.limit.value_or(unlimited)),
+    Results(const Select& query, const QueryOptions& options, QueryResult& result,
+            QueryResources& resources)
+        : query_(query), result_(result), resources_(resources), distinct_memory_(resources),
+          order_memory_(resources),
+          sorter_(resources,
+                  [this](const Candidate& a, const Candidate& b) { return precedes(a, b); }),
+          limit_(query.limit.value_or(unlimited)),
           needs_probe_(options.max_rows && *options.max_rows < limit_),
           cap_(needs_probe_ ? *options.max_rows : limit_),
           ordered_cap_(cap_ + static_cast<std::size_t>(needs_probe_) > unlimited - query.offset
@@ -594,8 +746,13 @@ class Results {
         for (const auto& field : query_.projections) {
             projection.push_back(evaluate(field.expression, row));
         }
-        if (query_.distinct && !seen_.insert(projection).second)
-            return true;
+        if (query_.distinct) {
+            if (seen_.contains(projection))
+                return true;
+            if (resources_.bounded())
+                distinct_memory_.add(row_memory(projection) + 64);
+            seen_.insert(projection);
+        }
         if (query_.order_by.empty())
             return append_direct(std::move(projection));
 
@@ -610,6 +767,30 @@ class Results {
         const auto before = [this](const Candidate& lhs, const Candidate& rhs) {
             return precedes(lhs, rhs);
         };
+        if (resources_.bounded()) {
+            const auto bytes = candidate_memory(candidate_);
+            if (ordered_.size() == ordered_cap_) {
+                if (!before(candidate_, ordered_.front()))
+                    return true;
+                const auto released = candidate_memory(ordered_.front());
+                if (bytes <= resources_.available() + released) {
+                    std::pop_heap(ordered_.begin(), ordered_.end(), before);
+                    order_memory_.subtract(released);
+                    std::swap(ordered_.back(), candidate_);
+                    order_memory_.add(bytes);
+                    std::push_heap(ordered_.begin(), ordered_.end(), before);
+                    return true;
+                }
+                flush();
+            } else if (bytes > resources_.available() / 2 && !ordered_.empty()) {
+                flush();
+            }
+            order_memory_.add(bytes);
+            ordered_.push_back(std::move(candidate_));
+            if (ordered_cap_ != unlimited)
+                std::push_heap(ordered_.begin(), ordered_.end(), before);
+            return true;
+        }
         if (ordered_cap_ == unlimited) {
             ordered_.push_back(std::move(candidate_));
         } else if (ordered_.size() < ordered_cap_) {
@@ -624,6 +805,25 @@ class Results {
     }
 
     void finish() {
+        if (resources_.bounded() && !query_.order_by.empty()) {
+            if (spilled_) {
+                flush();
+                sorter_.drain(
+                    [&](Candidate&& item) { return append_direct(std::move(item.values)); });
+            } else {
+                const auto before = [this](const Candidate& a, const Candidate& b) {
+                    return precedes(a, b);
+                };
+                std::sort(ordered_.begin(), ordered_.end(), before);
+                // Convert retained sort charges to result charges as rows are consumed.
+                order_memory_.clear();
+                for (auto& item : ordered_) {
+                    if (!append_direct(std::move(item.values)))
+                        break;
+                }
+            }
+            return;
+        }
         if (ordered_.empty())
             return;
         const auto before = [this](const Candidate& lhs, const Candidate& rhs) {
@@ -643,6 +843,12 @@ class Results {
     }
 
   private:
+    void flush() {
+        order_memory_.clear();
+        sorter_.flush(ordered_);
+        spilled_ = true;
+    }
+
     bool append_direct(std::vector<Value> projection) {
         if (skipped_ < query_.offset) {
             ++skipped_;
@@ -652,6 +858,8 @@ class Results {
             result_.truncated = true;
             return false;
         }
+        if (resources_.bounded())
+            resources_.retain(row_memory(projection) + 2 * sizeof(std::vector<Value>));
         result_.rows.push_back(std::move(projection));
         return needs_probe_ || result_.rows.size() < cap_;
     }
@@ -678,6 +886,11 @@ class Results {
     static constexpr auto unlimited = std::numeric_limits<std::size_t>::max();
     const Select& query_;
     QueryResult& result_;
+    QueryResources& resources_;
+    MemoryCharge distinct_memory_;
+    MemoryCharge order_memory_;
+    ExternalSort sorter_;
+    bool spilled_ = false;
     std::size_t limit_;
     bool needs_probe_;
     std::size_t cap_;
@@ -689,12 +902,15 @@ class Results {
     Candidate candidate_;
 };
 
-void aggregate_rows(const Select& query, Plan& plan, Scanner& scanner, Results& results) {
+void aggregate_rows(const Select& query, Plan& plan, Scanner& scanner, Results& results,
+                    QueryResources& resources) {
+    MemoryCharge memory(resources);
     std::unordered_map<Key, std::size_t, KeyHash, KeyEqual> index;
     std::vector<Group> groups;
     Key key;
     key.reserve(query.group_by.size());
     if (query.group_by.empty()) {
+        memory.add(sizeof(Group) + plan.aggregates.size() * sizeof(AggregateState));
         groups.push_back({&key, std::vector<AggregateState>(plan.aggregates.size())});
     }
     scanner.run([&](const Row& row) {
@@ -704,13 +920,17 @@ void aggregate_rows(const Select& query, Plan& plan, Scanner& scanner, Results& 
             for (const auto& expression : query.group_by)
                 key.push_back(evaluate(expression, row));
             const auto [entry, inserted] = index.try_emplace(key, groups.size());
-            if (inserted)
+            if (inserted) {
+                if (resources.bounded())
+                    memory.add(sizeof(Group) * 2 + 64 + row_memory(key) +
+                               plan.aggregates.size() * sizeof(AggregateState));
                 groups.push_back(
                     {&entry->first, std::vector<AggregateState>(plan.aggregates.size())});
+            }
             group = entry->second;
         }
         for (std::size_t slot = 0; slot < plan.aggregates.size(); ++slot) {
-            groups[group].states[slot].consume(plan.aggregates[slot], row);
+            groups[group].states[slot].consume(plan.aggregates[slot], row, memory);
         }
         return true;
     });
@@ -754,11 +974,91 @@ void load_fields(Plan& plan, QueryContext& context) {
             continue;
         auto& field = plan.fields[index];
         const auto& relation = *plan.sources[field.source];
-        if (relation.scan)
+        if (relation.scan && relation.scan->segmented())
+            field.scan = relation.scan.get();
+        else if (relation.scan)
             field.column = &relation.scan->column(field.index);
         else
             field.materialized = &relation.materialized->rows;
     }
+}
+
+std::optional<std::int64_t> parallel_count(const PreparedSelect& prepared, QueryContext& context) {
+    const auto& query = prepared.query;
+    const auto& plan = prepared.plan;
+    if (context.options.threads <= 1 || plan.sources.size() != 1 || !query.where || query.having ||
+        query.distinct || !query.group_by.empty() || !query.order_by.empty() || query.offset != 0 ||
+        query.projections.size() != 1 || plan.aggregates.size() != 1 ||
+        plan.aggregates.front().operation != count || plan.aggregates.front().input ||
+        query.projections.front().expression.kind != ExprKind::aggregate_slot ||
+        !plan.sources.front()->scan)
+        return std::nullopt;
+    const auto* table = plan.sources.front()->scan->segmented();
+    if (!table)
+        return std::nullopt;
+    const auto& blocks = table->manifest().blocks;
+    auto workers = std::min(context.options.threads, blocks.size());
+    const auto filters = scan_filters(query, plan);
+    std::vector<std::size_t> active;
+    for (std::size_t index = 0; index < blocks.size(); ++index) {
+        if (skip_block(blocks[index], filters))
+            continue;
+        active.push_back(index);
+    }
+    workers = std::min(workers, active.size());
+    if (workers < 2)
+        return std::nullopt;
+    for (const auto index : active)
+        context.visit_rows(blocks[index].end - (index == 0 ? 0 : blocks[index - 1].end));
+    context.metrics.blocks_skipped += blocks.size() - active.size();
+    context.metrics.scan_workers = std::max(context.metrics.scan_workers, workers);
+    auto worker_memory =
+        context.scan_memory.value_or(std::numeric_limits<std::size_t>::max()) / workers;
+    if (!context.scan_memory)
+        worker_memory = std::numeric_limits<std::size_t>::max();
+
+    using Partition = std::pair<std::int64_t, std::uint64_t>;
+    std::vector<std::future<Partition>> tasks;
+    tasks.reserve(workers);
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+        tasks.push_back(std::async(std::launch::async, [&, worker] {
+            auto fields = plan.fields;
+            std::int64_t matches_count = 0;
+            std::uint64_t bytes = 0;
+            const auto first = active.size() * worker / workers;
+            const auto end = active.size() * (worker + 1) / workers;
+            for (auto offset = first; offset < end; ++offset) {
+                const auto block = table->open(active[offset]);
+                std::uint64_t charged = 0;
+                for (std::size_t slot = 0; slot < fields.size(); ++slot) {
+                    if (!plan.required[slot])
+                        continue;
+                    const auto column = fields[slot].index;
+                    const auto size = block->column_memory(column);
+                    if (size > worker_memory - charged)
+                        throw Error(ErrorCode::resource_limit,
+                                    "parallel scan exceeded its memory budget");
+                    charged += size;
+                    fields[slot].column = &block->column(column);
+                }
+                std::array<std::size_t, 1> positions{};
+                const Row row{fields, positions, {}, {}};
+                for (; positions[0] < block->summary().rows; ++positions[0]) {
+                    if (matches(*query.where, row))
+                        matches_count = checked_add(matches_count, 1);
+                }
+                bytes += block->bytes_read();
+            }
+            return Partition{matches_count, bytes};
+        }));
+    }
+    std::int64_t total = 0;
+    for (auto& task : tasks) {
+        const auto [matches_count, bytes] = task.get();
+        total = checked_add(total, matches_count);
+        context.metrics.storage_bytes_read += bytes;
+    }
+    return total;
 }
 
 QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
@@ -782,13 +1082,20 @@ QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
         return result;
     }
 
-    Results results(query, options, result);
+    Results results(query, options, result, context.resources);
     if (results.immediately_empty())
         return result;
+    if (const auto counted = parallel_count(prepared, context)) {
+        if (options.max_rows == 0)
+            result.truncated = true;
+        else
+            result.rows.push_back({*counted});
+        return result;
+    }
     load_fields(plan, context);
     Scanner scanner(plan, query, context);
     if (!plan.aggregates.empty() || !query.group_by.empty()) {
-        aggregate_rows(query, plan, scanner, results);
+        aggregate_rows(query, plan, scanner, results, context.resources);
     } else {
         scanner.run([&](const Row& row) { return results.add(row); });
     }
@@ -808,8 +1115,13 @@ void add_fields(std::vector<Field>& fields, const Table& table, std::string_view
 }
 
 QueryResult execute_select(Select query, const Catalog& catalog, const QueryOptions& options) {
-    QueryContext context{catalog, options.max_scan_rows, {}, {}};
+    QueryContext context(catalog, options);
     auto prepared = prepare(std::move(query), {}, context);
+    if (options.max_memory_bytes && !context.physical_tables.empty()) {
+        context.scan_memory = *options.max_memory_bytes / 2 / context.physical_tables.size();
+        for (auto& entry : context.physical_tables)
+            entry.second->scan->limit(context.scan_memory);
+    }
     QueryResult result;
     if (prepared.query.explain) {
         result.columns.push_back({"plan", DataType::string});

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added durable per-table commits, process-lifetime writer locks, checksum verification, and verified backups.
+- Added immutable column blocks, CSV and SQL append, and migration from version 1 and 2 table files.
+- Added numeric block pruning, parallel filtered counts, query working-memory limits, and disk-backed sorts and equality joins.
+- Added crash recovery and larger-than-memory regression workloads.
+
 ## 0.3.0 — 2026-12-01
 
 - Restyled the local workbench with notebook execution prompts, compact query tabs, and a light catalog. Added table filtering and Shift+Enter execution.

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -8,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include "storage/builder.hpp"
+#include "storage/snapshot.hpp"
 #include "stratum/database.hpp"
 #include "test_support.hpp"
 
@@ -364,9 +367,11 @@ TEST(Database, ReadsOnlyNeededPayloadsAndExplainsWithoutPayload) {
     const auto filtered = database.execute("SELECT SUM(amount) FROM wide WHERE id>=29");
     const auto full = database.execute("SELECT * FROM wide LIMIT 1");
     EXPECT_EQ(filtered.rows, (Rows{{integer(180)}}));
-    EXPECT_EQ(filtered.metrics.storage_bytes_read - count.metrics.storage_bytes_read,
-              32U * 8U * 2U);
-    EXPECT_EQ(full.metrics.storage_bytes_read, std::filesystem::file_size(path / "wide.stbl"));
+    EXPECT_GT(filtered.metrics.storage_bytes_read,
+              count.metrics.storage_bytes_read + 32U * 8U * 2U);
+    EXPECT_EQ(full.metrics.storage_bytes_read - count.metrics.storage_bytes_read,
+              std::filesystem::file_size(
+                  std::filesystem::directory_iterator(path / ".stratum-segments")->path()));
     EXPECT_LT(filtered.metrics.storage_bytes_read, full.metrics.storage_bytes_read / 100);
     const auto plan =
         database.execute("EXPLAIN WITH q AS (SELECT amount/0 AS n FROM wide) SELECT n FROM q");
@@ -413,10 +418,159 @@ TEST(Database, ReadsVersionOneSnapshotsAndRewritesThemOnMutation) {
     EXPECT_EQ(database.execute("UPDATE legacy SET id=id+1").affected_rows, 1U);
     EXPECT_EQ(database.execute("SELECT id FROM legacy").rows, (Rows{{integer(43)}}));
     std::ifstream new_file(file, std::ios::binary);
-    new_file.seekg(7);
-    EXPECT_EQ(new_file.get(), 2);
-    EXPECT_LT(database.execute("SELECT id FROM legacy").metrics.storage_bytes_read,
-              std::filesystem::file_size(file));
+    std::string signature;
+    std::getline(new_file, signature);
+    EXPECT_EQ(signature, "STRATUM SEGMENTS 1");
+    EXPECT_FALSE(database.migrate("legacy"));
+}
+
+void ordered_csv(const std::filesystem::path& path, int first, int end) {
+    std::ofstream out(path);
+    out << "id,amount,tag\n";
+    for (auto number = first; number < end; ++number)
+        out << number << ',' << number % 11 << ",label" << number % 3 << '\n';
+}
+
+std::vector<std::filesystem::path> blocks(const std::filesystem::path& root) {
+    std::vector<std::filesystem::path> result;
+    for (const auto& entry : std::filesystem::directory_iterator(root / ".stratum-segments"))
+        result.push_back(entry.path());
+    std::ranges::sort(result);
+    return result;
+}
+
+TEST(Database, AppendsPrunesBlocksAndCountsInParallel) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto csv = temp.path() / "input.csv";
+    ordered_csv(csv, 0, 9000);
+    Database database(path);
+    ASSERT_EQ(database.import_csv("events", csv), 9000U);
+    const auto first = blocks(path);
+    ASSERT_EQ(first.size(), 3U);
+    ordered_csv(csv, 9000, 14000);
+    ASSERT_EQ(database.import_csv("events", csv, {.schema = std::nullopt, .append = true}), 5000U);
+    const auto after = blocks(path);
+    ASSERT_EQ(after.size(), 5U);
+    EXPECT_TRUE(std::ranges::includes(after, first));
+
+    const auto all = database.execute("SELECT COUNT(*) FROM events WHERE id >= 0");
+    const auto filtered = database.execute(
+        "SELECT COUNT(*) FROM events WHERE 10000 <= id AND id < 13500", {.threads = 4});
+    EXPECT_EQ(filtered.rows, (Rows{{integer(3500)}}));
+    EXPECT_EQ(filtered.metrics.blocks_skipped, 3U);
+    EXPECT_EQ(filtered.metrics.rows_scanned, 5000U);
+    EXPECT_EQ(filtered.metrics.scan_workers, 2U);
+    EXPECT_LT(filtered.metrics.storage_bytes_read, all.metrics.storage_bytes_read);
+    EXPECT_EQ(
+        database.execute("SELECT COUNT(*) FROM events WHERE id >= 14000", {.max_scan_rows = 0})
+            .rows,
+        (Rows{{integer(0)}}));
+    expect_error(
+        [&] {
+            (void)database.execute("SELECT COUNT(*) FROM events WHERE id >= 0",
+                                   {.max_scan_rows = 4096, .threads = 4});
+        },
+        ErrorCode::resource_limit);
+
+    ordered_csv(csv, 14000, 19000);
+    {
+        std::ofstream out(csv, std::ios::app);
+        out << "broken,0,text\n";
+    }
+    expect_error(
+        [&] { (void)database.import_csv("events", csv, {.schema = std::nullopt, .append = true}); },
+        ErrorCode::invalid_value);
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM events").rows, (Rows{{integer(14000)}}));
+}
+
+TEST(Database, MigratesVersionTwoAndVerifiesBackupAndCorruption) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto destination = temp.path() / "backup";
+    Database database(path);
+    detail::TableBuilder builder(Schema({{"id", DataType::int64}, {"note", DataType::string}}));
+    builder.append(std::vector<Value>{integer(42), text("valid")});
+    detail::write_table(path / "legacy.stbl", std::move(builder).finish());
+    EXPECT_EQ(database.execute("SELECT id FROM legacy").rows, (Rows{{integer(42)}}));
+    ASSERT_TRUE(database.migrate("legacy"));
+    EXPECT_FALSE(database.migrate("legacy"));
+    database.verify();
+    database.backup(destination);
+    Database restored(destination);
+    restored.verify();
+    EXPECT_EQ(restored.execute("SELECT * FROM legacy").rows, (Rows{{integer(42), text("valid")}}));
+    expect_error([&] { database.backup(destination); }, ErrorCode::database_io);
+
+    const auto segment = blocks(path).front();
+    {
+        std::fstream file(segment, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(-1, std::ios::end);
+        file.put(1);
+    }
+    EXPECT_EQ(database.execute("SELECT id FROM legacy").rows, (Rows{{integer(42)}}));
+    expect_error([&] { (void)database.execute("SELECT note FROM legacy"); },
+                 ErrorCode::database_format, "checksum");
+    expect_error([&] { database.verify(); }, ErrorCode::database_format, "checksum");
+    const auto bad_backup = temp.path() / "bad-backup";
+    expect_error([&] { database.backup(bad_backup); }, ErrorCode::database_format, "checksum");
+    EXPECT_FALSE(std::filesystem::exists(bad_backup));
+    EXPECT_EQ(restored.execute("SELECT note FROM legacy").rows, (Rows{{text("valid")}}));
+}
+
+TEST(Database, SpillsStableSortsAndHashJoinsWithinQueryBudgets) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto csv = temp.path() / "input.csv";
+    ordered_csv(csv, 0, 10001);
+    Database database(path);
+    ASSERT_EQ(database.import_csv("events", csv), 10001U);
+    (void)database.execute("CREATE TABLE lookup (id INT64)");
+    (void)database.execute("INSERT INTO lookup VALUES (10),(9999),(NULL),(11000)");
+    const QueryOptions budget{.max_memory_bytes = 384U * 1024U,
+                              .max_temp_bytes = 16U * 1024U * 1024U,
+                              .temp_directory = temp.path() / "scratch"};
+    const auto sorted = "SELECT id, amount FROM events ORDER BY amount DESC LIMIT 20 OFFSET 4500";
+    const auto spilled = database.execute(sorted, budget);
+    EXPECT_EQ(spilled.rows, database.execute(sorted).rows);
+    EXPECT_GT(spilled.metrics.spill_bytes_written, 0U);
+    const auto top = "SELECT id, amount FROM events ORDER BY amount DESC LIMIT 20";
+    const auto bounded = database.execute(top, budget);
+    EXPECT_EQ(bounded.rows, database.execute(top).rows);
+    EXPECT_EQ(bounded.metrics.spill_bytes_written, 0U);
+
+    auto text_budget = budget;
+    text_budget.max_memory_bytes = 768U * 1024U;
+    const auto text_order = "SELECT id, tag FROM events ORDER BY tag DESC LIMIT 15 OFFSET 4500";
+    const auto text_sorted = database.execute(text_order, text_budget);
+    EXPECT_EQ(text_sorted.rows, database.execute(text_order).rows);
+    EXPECT_GT(text_sorted.metrics.spill_bytes_written, 0U);
+
+    const auto query =
+        "SELECT lookup.id, events.amount FROM lookup LEFT JOIN events ON lookup.id=events.id";
+    const auto joined = database.execute(query, budget);
+    EXPECT_EQ(joined.rows, database.execute(query).rows);
+    EXPECT_GT(joined.metrics.spill_bytes_written, 0U);
+    const auto many = "SELECT lookup.id, events.id FROM lookup LEFT JOIN events ON "
+                      "lookup.id=events.amount LIMIT 7";
+    EXPECT_EQ(database.execute(many, budget).rows, database.execute(many).rows);
+    expect_error(
+        [&] { (void)database.execute("SELECT id, COUNT(*) FROM events GROUP BY id", budget); },
+        ErrorCode::resource_limit, "memory");
+
+    EXPECT_TRUE(std::filesystem::is_empty(budget.temp_directory));
+
+    auto no_scratch = budget;
+    no_scratch.max_temp_bytes = 10;
+    expect_error([&] { (void)database.execute(sorted, no_scratch); }, ErrorCode::resource_limit,
+                 "temporary");
+    expect_error([&] { (void)database.execute(query, no_scratch); }, ErrorCode::resource_limit,
+                 "temporary");
+    auto no_memory = budget;
+    no_memory.max_memory_bytes = 100;
+    expect_error([&] { (void)database.execute("SELECT SUM(id) FROM events", no_memory); },
+                 ErrorCode::resource_limit, "memory");
+    EXPECT_TRUE(std::filesystem::is_empty(budget.temp_directory));
 }
 
 } // namespace

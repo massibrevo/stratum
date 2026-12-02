@@ -42,17 +42,18 @@ Use the same database directory to reopen tables in another session. Add `--json
 
 Install with `cmake --install build/release --prefix "$PWD/build/install"`. C++ applications can use `find_package(Stratum CONFIG REQUIRED)` and link `stratum::engine`. See [getting started](docs/getting-started.md) for the embedding API and all launch options.
 
-## What v0.3.0 supports
+## What Stratum supports
 
 - Persistent local or in-memory databases with `INT64`, `DOUBLE`, `BOOLEAN`, `TEXT`, and SQL `NULL`.
 - CSV import with full-column type inference, an explicit schema, or lossless text mode.
 - SQL filters, expressions, joins, grouping, aggregate functions, ordering, limits, and query plans.
 - Non-recursive common table expressions and derived tables in `FROM` and `JOIN`.
 - `CREATE TABLE`, `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `SHOW TABLES`, and `DESCRIBE`.
-- Indexed snapshots that read only the columns a query needs, metadata-only counts, equality hash joins, and bounded ordering.
-- Optional row-scan budgets and per-query reporting for logical bytes read from storage.
+- Immutable column blocks that can skip irrelevant rows, incremental CSV imports, and metadata-only counts.
+- Optional row and working-memory budgets, disk-backed sorts and equality joins, and parallel filtered counts.
+- Durable table publication, checksum verification, recoverable writer locks, and verified backups. [Backup and migration guide](docs/storage-recovery.md)
 
-The [SQL reference](docs/sql-support.md) defines the implemented dialect. Queries load referenced columns and intermediate results into memory. Imports and most writes still materialize the full table. Multi-statement transactions, secondary indexes, parallel execution, and disk spilling are listed in the [roadmap](docs/roadmap.md).
+The [SQL reference](docs/sql-support.md) defines the implemented dialect. Block scans can exceed available RAM. Grouping and owned result rows are memory-bounded when a query budget is set. Updates and filtered deletes may still materialize whole tables. See the [roadmap](docs/roadmap.md) for broader parallel execution, multi-statement transactions, and secondary indexes.
 
 ## Build and verify
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Stratum VERSION 0.3.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
+project(Stratum VERSION 0.4.0 DESCRIPTION "A columnar analytical engine built from first principles" LANGUAGES CXX)
 
 option(STRATUM_BUILD_TESTS "Build GoogleTest and CLI integration tests" OFF)
 option(STRATUM_BUILD_BENCHMARKS "Build Google Benchmark workloads" OFF)
@@ -56,8 +56,11 @@ add_library(stratum_engine STATIC
     src/sql/expression.cpp
     src/sql/parser.cpp
     src/sql/select.cpp
+    src/sql/spill.cpp
     src/storage/builder.cpp
     src/storage/column.cpp
+    src/storage/files.cpp
+    src/storage/segments.cpp
     src/storage/schema.cpp
     src/storage/snapshot.cpp
     src/storage/table.cpp
@@ -124,6 +127,9 @@ if(STRATUM_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/workbench_test.py"
             "$<TARGET_FILE:stratum>" "${CMAKE_CURRENT_SOURCE_DIR}/workbench/server.py")
         set_tests_properties(Workbench.Http PROPERTIES TIMEOUT 35 SKIP_RETURN_CODE 77)
+        add_test(NAME Storage.CrashRecovery COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/crash_recovery.py" "$<TARGET_FILE:stratum>")
+        set_tests_properties(Storage.CrashRecovery PROPERTIES TIMEOUT 40 SKIP_RETURN_CODE 77)
     endif()
 endif()
 

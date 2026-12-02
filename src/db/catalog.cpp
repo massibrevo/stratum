@@ -2,17 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <system_error>
 #include <utility>
+
+#include "storage/builder.hpp"
 
 namespace stratum::detail {
 namespace {
 
 constexpr std::string_view marker_name = "stratum.meta";
 constexpr std::string_view marker_contents = "STRATUM DATABASE 1\n";
-constexpr std::string_view lock_name = ".stratum-write";
-constexpr std::string_view pending_name = "pending";
+constexpr std::string_view legacy_lock = ".stratum-write";
+constexpr std::string_view lock_name = ".stratum.lock";
+constexpr std::string_view pending_name = ".stratum.pending";
 constexpr std::string_view table_extension = ".stbl";
 
 void check_name(std::string_view name) {
@@ -25,14 +29,41 @@ void check_name(std::string_view name) {
 }
 
 void write_marker(const std::filesystem::path& directory) {
-    const auto temporary = directory / lock_name / pending_name;
+    const auto temporary = directory / pending_name;
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
     file << marker_contents;
     file.close();
     if (!file) {
         throw Error(ErrorCode::database_io, "could not initialize the database directory");
     }
-    std::filesystem::rename(temporary, directory / marker_name);
+    publish_file(temporary, directory / marker_name);
+}
+
+void split_table(const Table& table, const ChunkConsumer& consume) {
+    if (table.row_count() <= 1) {
+        consume(table);
+        return;
+    }
+    TableBuilder builder(table.schema());
+    std::vector<Value> row(table.schema().size());
+    std::size_t bytes = 0;
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < table.row_count(); ++index) {
+        for (std::size_t column = 0; column < row.size(); ++column)
+            row[column] = table.column(column).value_at(index);
+        const auto size = row_memory(row);
+        if (count != 0 &&
+            (count == segment_rows || size > segment_bytes - std::min(bytes, segment_bytes))) {
+            consume(std::move(builder).finish());
+            builder = TableBuilder(table.schema());
+            bytes = 0;
+            count = 0;
+        }
+        builder.append(row);
+        bytes += size;
+        ++count;
+    }
+    consume(std::move(builder).finish());
 }
 
 } // namespace
@@ -47,23 +78,12 @@ bool valid_table_name(std::string_view name) noexcept {
     });
 }
 
-WriteLock::WriteLock(const std::filesystem::path& directory) {
-    if (directory.empty()) {
-        return;
-    }
-    path_ = directory / lock_name;
-    if (!std::filesystem::create_directory(path_)) {
-        throw Error(ErrorCode::database_busy,
-                    "database is busy. Another writer holds " + path_.string());
-    }
-}
-
-WriteLock::~WriteLock() {
-    if (!path_.empty()) {
-        std::error_code error;
-        std::filesystem::remove(path_ / pending_name, error);
-        std::filesystem::remove(path_, error);
-    }
+FileLock Catalog::lock_writer() const {
+    if (!persistent())
+        return FileLock(std::filesystem::path{});
+    if (std::filesystem::exists(directory_ / legacy_lock))
+        throw Error(ErrorCode::database_busy, "database is busy. A legacy writer lock is present");
+    return FileLock(directory_ / lock_name);
 }
 
 Catalog::Catalog(const std::filesystem::path& directory)
@@ -71,17 +91,20 @@ Catalog::Catalog(const std::filesystem::path& directory)
     if (directory.empty()) {
         throw Error(ErrorCode::database_io, "database directory cannot be empty");
     }
-    std::filesystem::create_directories(directory_);
+    if (std::filesystem::create_directories(directory_))
+        sync_directory(directory_.parent_path());
     const auto marker = directory_ / marker_name;
     if (!std::filesystem::exists(marker)) {
         const auto lock = lock_writer();
         if (!std::filesystem::exists(marker)) {
             for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
-                if (entry.path().filename() != lock_name) {
+                if (entry.path().filename() != lock_name &&
+                    entry.path().filename() != pending_name) {
                     throw Error(ErrorCode::database_format,
                                 "database directory is nonempty and has no Stratum marker");
                 }
             }
+            std::filesystem::remove(directory_ / pending_name);
             write_marker(directory_);
         }
     }
@@ -123,7 +146,18 @@ std::shared_ptr<const Table> Catalog::load(std::string_view name) const {
         return tables_.find(name)->second;
     }
     try {
-        return std::make_shared<Table>(read_table(table_path(name)));
+        const auto path = table_path(name);
+        if (!is_segmented(path))
+            return std::make_shared<Table>(read_table(path));
+        SegmentedTable table(path);
+        TableBuilder builder(table.manifest().schema, table.manifest().rows());
+        std::vector<Value> row(table.manifest().schema.size());
+        for (std::size_t index = 0; index < table.manifest().rows(); ++index) {
+            for (std::size_t column = 0; column < row.size(); ++column)
+                row[column] = table.value(column, index);
+            builder.append(row);
+        }
+        return std::make_shared<Table>(std::move(builder).finish());
     } catch (const Error& error) {
         throw Error(error.code(), "table '" + std::string(name) + "': " + error.what());
     }
@@ -131,14 +165,32 @@ std::shared_ptr<const Table> Catalog::load(std::string_view name) const {
 
 TableScan::TableScan(std::shared_ptr<const Table> memory) : memory_(std::move(memory)) {}
 
-TableScan::TableScan(std::string_view name, const std::filesystem::path& path)
-    : snapshot_(std::make_unique<TableSnapshot>(path)), name_(name) {}
+TableScan::TableScan(std::string_view name, const std::filesystem::path& path) : name_(name) {
+    if (is_segmented(path)) {
+        segmented_ = std::make_unique<SegmentedTable>(path);
+        return;
+    }
+    try {
+        snapshot_ = std::make_unique<TableSnapshot>(path);
+    } catch (const Error& error) {
+        // A writer may have atomically migrated the file after the first signature read.
+        if (error.code() != ErrorCode::database_format || !is_segmented(path))
+            throw;
+        segmented_ = std::make_unique<SegmentedTable>(path);
+        return;
+    }
+    loaded_.resize(snapshot_->summary().schema.size());
+}
 
 const Schema& TableScan::schema() const {
+    if (segmented_)
+        return segmented_->manifest().schema;
     return memory_ ? memory_->schema() : snapshot_->summary().schema;
 }
 
 std::size_t TableScan::row_count() const {
+    if (segmented_)
+        return segmented_->manifest().rows();
     return memory_ ? memory_->row_count() : snapshot_->summary().rows;
 }
 
@@ -146,17 +198,58 @@ const Column& TableScan::column(std::size_t index) const {
     if (memory_)
         return memory_->column(index);
     try {
+        if (memory_limit_ && !loaded_[index]) {
+            const auto bytes = snapshot_->column_memory(index);
+            if (bytes > *memory_limit_ - decoded_)
+                throw Error(ErrorCode::resource_limit,
+                            "query exceeded the memory budget reading a legacy table");
+            decoded_ += bytes;
+            if (snapshot_->indexed())
+                loaded_[index] = true;
+            else
+                std::fill(loaded_.begin(), loaded_.end(), true);
+        }
         return snapshot_->column(index);
     } catch (const Error& error) {
         throw Error(error.code(), "table '" + name_ + "': " + error.what());
     }
 }
 
-std::uint64_t TableScan::bytes_read() const { return snapshot_ ? snapshot_->bytes_read() : 0; }
+Value TableScan::value(std::size_t column, std::size_t row) const {
+    if (!segmented_)
+        return this->column(column).value_at(row);
+    try {
+        return segmented_->value(column, row);
+    } catch (const Error& error) {
+        throw Error(error.code(), "table '" + name_ + "': " + error.what());
+    }
+}
 
-bool TableScan::projected_disk_reads() const { return snapshot_ && snapshot_->indexed(); }
+void TableScan::limit(std::optional<std::size_t> bytes) {
+    memory_limit_ = bytes;
+    if (segmented_)
+        segmented_->limit(bytes);
+}
 
-bool TableScan::on_disk() const { return static_cast<bool>(snapshot_); }
+void TableScan::verify() const {
+    if (segmented_)
+        segmented_->verify();
+    else if (snapshot_)
+        for (std::size_t index = 0; index < schema().size(); ++index)
+            (void)snapshot_->column(index);
+}
+
+std::uint64_t TableScan::bytes_read() const {
+    if (segmented_)
+        return segmented_->bytes_read();
+    return snapshot_ ? snapshot_->bytes_read() : 0;
+}
+
+bool TableScan::projected_disk_reads() const {
+    return segmented_ || (snapshot_ && snapshot_->indexed());
+}
+
+bool TableScan::on_disk() const { return snapshot_ || segmented_; }
 
 std::shared_ptr<TableScan> Catalog::open_scan(std::string_view name) const {
     if (!contains(name)) {
@@ -195,15 +288,124 @@ std::vector<std::string> Catalog::names() const {
 }
 
 void Catalog::put(std::string_view name, Table table) {
-    if (directory_.empty()) {
+    if (!persistent()) {
         check_name(name);
         tables_.insert_or_assign(std::string(name), std::make_shared<Table>(std::move(table)));
         return;
     }
+    put_chunks(name, false, [&](const ChunkConsumer& consume) { split_table(table, consume); });
+}
+
+void Catalog::append(std::string_view name, Table table) {
+    put_chunks(name, true, [&](const ChunkConsumer& consume) { split_table(table, consume); });
+}
+
+void Catalog::put_chunks(std::string_view name, bool append, const ChunkProducer& produce) {
+    if (!persistent()) {
+        std::optional<TableBuilder> builder;
+        if (append)
+            builder.emplace(*load(name), 0);
+        produce([&](Table block) {
+            if (!builder)
+                builder.emplace(block.schema());
+            std::vector<Value> row(block.schema().size());
+            for (std::size_t index = 0; index < block.row_count(); ++index) {
+                for (std::size_t column = 0; column < row.size(); ++column)
+                    row[column] = block.column(column).value_at(index);
+                builder->append(row);
+            }
+        });
+        if (builder)
+            put(name, std::move(*builder).finish());
+        return;
+    }
     const auto path = table_path(name);
-    const auto temporary = directory_ / lock_name / pending_name;
-    write_table(temporary, table);
-    std::filesystem::rename(temporary, path);
+    std::filesystem::remove(directory_ / pending_name);
+    std::optional<SegmentWriter> writer;
+    if (append) {
+        if (!contains(name))
+            throw Error(ErrorCode::sql_semantic, "unknown table '" + std::string(name) + "'");
+        if (is_segmented(path)) {
+            writer.emplace(path, read_manifest(path));
+        } else {
+            const auto old = read_table(path);
+            writer.emplace(path, Manifest{old.schema(), {}});
+            split_table(old, [&](const Table& block) { writer->add(block); });
+        }
+    }
+    produce([&](Table block) {
+        if (!writer)
+            writer.emplace(path, Manifest{block.schema(), {}});
+        writer->add(block);
+    });
+    if (writer)
+        writer->commit();
+}
+
+bool Catalog::migrate(std::string_view name) {
+    const auto lock = lock_writer();
+    if (!persistent())
+        throw Error(ErrorCode::database_io, "migration requires a persistent database");
+    if (!contains(name))
+        throw Error(ErrorCode::sql_semantic, "unknown table '" + std::string(name) + "'");
+    const auto path = table_path(name);
+    if (is_segmented(path))
+        return false;
+    put(name, read_table(path));
+    return true;
+}
+
+void Catalog::verify() const {
+    for (const auto& name : names())
+        open_scan(name)->verify();
+}
+
+void Catalog::backup(const std::filesystem::path& destination) const {
+    if (!persistent() || destination.empty())
+        throw Error(ErrorCode::database_io,
+                    "backup requires a persistent database and a destination");
+    const auto lock = lock_writer();
+    const auto target = std::filesystem::weakly_canonical(destination);
+    const auto relative = target.lexically_relative(std::filesystem::canonical(directory_));
+    if ((!relative.empty() && *relative.begin() != "..") ||
+        std::filesystem::exists(std::filesystem::symlink_status(destination)))
+        throw Error(ErrorCode::database_io,
+                    "backup destination must be a new directory outside the database");
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto temporary = target.parent_path() / (".stratum-backup-" + std::to_string(ticks));
+    if (!std::filesystem::create_directory(temporary))
+        throw Error(ErrorCode::database_io, "backup staging directory already exists");
+    try {
+        const auto copy = [&](const auto& source, const auto& output) {
+            std::filesystem::copy_file(source, output);
+            sync_file(output);
+        };
+        copy(directory_ / marker_name, temporary / marker_name);
+        for (const auto& name : names()) {
+            const auto table = open_scan(name);
+            copy(table_path(name), temporary / table_path(name).filename());
+            if (const auto* segmented = table->segmented()) {
+                std::filesystem::create_directory(temporary / segment_directory);
+                for (const auto& segment : segmented->manifest().blocks) {
+                    const auto output = segment_path(temporary, segment);
+                    if (!std::filesystem::exists(output))
+                        copy(segment_path(directory_, segment), output);
+                }
+            }
+        }
+        Catalog(temporary).verify();
+        if (std::filesystem::exists(temporary / segment_directory))
+            sync_directory(temporary / segment_directory);
+        sync_directory(temporary);
+        if (std::filesystem::exists(std::filesystem::symlink_status(target)))
+            throw Error(ErrorCode::database_io, "backup destination already exists");
+        std::filesystem::rename(temporary, target);
+        sync_directory(target.parent_path());
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove_all(temporary, error);
+        throw;
+    }
 }
 
 void Catalog::drop(std::string_view name) {
@@ -215,6 +417,7 @@ void Catalog::drop(std::string_view name) {
     if (!std::filesystem::remove(table_path(name))) {
         throw Error(ErrorCode::sql_semantic, "unknown table '" + std::string(name) + "'");
     }
+    sync_directory(directory_);
 }
 
 } // namespace stratum::detail

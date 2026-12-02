@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 
@@ -24,6 +25,8 @@ class TableSnapshot {
     [[nodiscard]] const Column& column(std::size_t index);
     [[nodiscard]] std::uint64_t bytes_read() const;
     [[nodiscard]] bool indexed() const;
+    [[nodiscard]] bool checksummed() const;
+    [[nodiscard]] std::uint64_t column_memory(std::size_t index) const;
     [[nodiscard]] Table materialize() &&;
 
   private:
@@ -31,7 +34,7 @@ class TableSnapshot {
     std::unique_ptr<Impl> impl_;
 };
 
-void write_table(const std::filesystem::path& path, const Table& table);
+void write_table(const std::filesystem::path& path, const Table& table, bool checksummed = false);
 [[nodiscard]] Table read_table(const std::filesystem::path& path);
 
 } // namespace stratum::detail

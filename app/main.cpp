@@ -26,8 +26,11 @@ constexpr std::size_t default_limit = 10;
 
 constexpr std::string_view usage = R"(Usage:
   stratum --version
-  stratum sql [--db PATH] [--json | --csv] [--max-rows N] [--max-scan-rows N] [STATEMENT]
-  stratum import TABLE FILE [--db PATH] [--schema NAME:TYPE,... | --text] [--replace]
+  stratum sql [--db PATH] [--json | --csv] [--max-rows N] [--max-scan-rows N] [--max-memory-bytes N] [--max-temp-bytes N] [--temp-dir PATH] [--threads N] [STATEMENT]
+  stratum import TABLE FILE [--db PATH] [--schema NAME:TYPE,... | --text] [--replace | --append]
+  stratum backup DESTINATION [--db PATH]
+  stratum verify [--db PATH]
+  stratum migrate TABLE [--db PATH]
   stratum inspect FILE [--schema NAME:TYPE,...]
   stratum preview FILE [--schema NAME:TYPE,...] [--limit N]
 
@@ -200,7 +203,8 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     const bool is_preview = command == "preview";
-    const bool database_command = command == "sql" || command == "import";
+    const bool database_command = command == "sql" || command == "import" || command == "backup" ||
+                                  command == "verify" || command == "migrate";
     if (!database_command && (args.size() < 3 || (!is_preview && command != "inspect"))) {
         std::cerr << usage;
         return 2;

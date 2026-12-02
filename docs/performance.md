@@ -125,3 +125,20 @@ Measured on 2026-12-01 on the Apple M3 Pro with Apple Clang 21.0.0, macOS 27.2, 
 | Version 2 | 53,600,093 B | 1,600,093 B | 3.31 ms | 6.13 ms |
 
 Version 2 avoided reading 97% of the snapshot by skipping the text column. The byte counts measure what the snapshot reader requests. OS cache state was uncontrolled. The benchmark reports the source data hash and reader binary hash alongside the median timings.
+
+## v0.4.0 block storage under a container memory limit
+
+The scale test generates 192,000 rows with a 768-byte text field, about 149 MB of CSV. It validates a complete text scan under a managed query budget, a four-worker filtered count, an external sort against an in-memory reference, and four concurrent readers. The complete scan touches every text field. GitHub CI runs the same workload in a container capped at 64 MiB with swap disabled.
+
+```sh
+docker build --tag stratum:scale-test .
+validation=$(mktemp -d)
+trap 'rm -rf -- "$validation"' EXIT
+docker run --rm --memory=64m --memory-swap=64m --cpus=2 --read-only --network none \
+  --user "$(id -u):$(id -g)" -v "$validation:/validation" \
+  -v "$PWD/scripts/verify_block_scaling.py:/opt/verify_block_scaling.py:ro" \
+  stratum:scale-test python3 /opt/verify_block_scaling.py \
+  --binary /usr/local/bin/stratum --scratch /validation
+```
+
+In the Linux arm64 run, the full scan consumed 148,999,773 logical snapshot bytes. The filtered count skipped 23 blocks, visited 97,792 rows, and consumed 787,786 logical snapshot bytes. The external sort wrote data to disk, returned the same rows as the in-memory sort, and cleaned up its temporary files.

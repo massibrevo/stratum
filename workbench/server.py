@@ -71,11 +71,11 @@ def is_read_query(sql):
 
 
 class Workspace:
-    def __init__(self, binary, database, demo, query_scan_limit, max_concurrent):
+    def __init__(self, binary, database, demo, query_options, max_concurrent):
         self.binary = str(binary)
         self.database = database
         self.demo = demo
-        self.query_scan_limit = query_scan_limit
+        self.query_options = query_options
         self.engine_slots = BoundedSemaphore(max_concurrent)
         self.workspace_id = sha256(str(database).encode()).hexdigest()[:16]
         result = subprocess.run([self.binary, "--version"], check=True, capture_output=True,
@@ -102,8 +102,7 @@ class Workspace:
 
     def query(self, sql, *, preview=True):
         args = ["sql", "--max-rows", str(PREVIEW_ROWS)] if preview else ["sql"]
-        if self.query_scan_limit is not None:
-            args.extend(["--max-scan-rows", str(self.query_scan_limit)])
+        args.extend(self.query_options)
         return self.run(args, sql.encode("utf-8"), timeout=60 if is_read_query(sql) else None)
 
     def import_csv(self, table, path, text=False):
@@ -262,16 +261,32 @@ def main():
                         help="Listen on the container interface; publish the port only on host loopback")
     parser.add_argument("--max-concurrent", type=int, default=4, help="Maximum concurrent engine processes")
     parser.add_argument("--query-scan-limit", type=int, help="Maximum row visits per SQL statement")
+    parser.add_argument("--query-memory-bytes", type=int, help="Managed working memory per SELECT")
+    parser.add_argument("--query-temp-bytes", type=int, help="Maximum temporary disk space per SELECT")
+    parser.add_argument("--query-temp-dir", type=Path, help="Directory for temporary disk data")
+    parser.add_argument("--query-threads", type=int, help="Maximum workers for an eligible SQL scan")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     if not 1 <= args.max_concurrent <= 128:
         parser.error("--max-concurrent must be between 1 and 128")
-    if args.query_scan_limit is not None and not 0 <= args.query_scan_limit <= sys.maxsize:
-        parser.error("--query-scan-limit must be a nonnegative integer in range")
+    query_options = []
+    for value, flag in ((args.query_scan_limit, "--max-scan-rows"),
+                        (args.query_memory_bytes, "--max-memory-bytes"),
+                        (args.query_temp_bytes, "--max-temp-bytes")):
+        if value is not None:
+            if not 0 <= value <= sys.maxsize:
+                parser.error(f"{flag} must be a nonnegative integer in range")
+            query_options.extend([flag, str(value)])
+    if args.query_temp_dir is not None:
+        query_options.extend(["--temp-dir", str(args.query_temp_dir.expanduser().resolve())])
+    if args.query_threads is not None:
+        if not 1 <= args.query_threads <= 32:
+            parser.error("--query-threads must be between 1 and 32")
+        query_options.extend(["--threads", str(args.query_threads)])
     try:
         workspace = Workspace(locate_binary(args.binary), args.db.expanduser().resolve(), args.demo,
-                              args.query_scan_limit, args.max_concurrent)
+                              query_options, args.max_concurrent)
         if args.demo:
             workspace.load_sample()
         else:

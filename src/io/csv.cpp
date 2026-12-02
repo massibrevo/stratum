@@ -1,5 +1,7 @@
 #include "io/csv.hpp"
 
+#include <algorithm>
+
 #include <cstdint>
 #include <fstream>
 #include <string_view>
@@ -8,6 +10,7 @@
 
 #include "io/numeric.hpp"
 #include "storage/builder.hpp"
+#include "storage/segments.hpp"
 #include "stratum/error.hpp"
 
 namespace stratum::detail {
@@ -109,51 +112,82 @@ void append_value(Column::Storage& buffer, std::string& text, std::size_t record
         buffer);
 }
 
-DataType infer_type(const std::vector<std::string>& values) {
+struct TypeInference {
     bool boolean = true;
     bool numeric = true;
     bool decimal = false;
     bool has_value = false;
     bool large_integer = false;
-    constexpr std::int64_t exact_integer_limit = 1LL << 53;
-    for (const auto& text : values) {
-        if (text.empty()) {
-            continue;
-        }
+
+    void accept(const std::string& text) {
+        if (text.empty() || (!numeric && !boolean))
+            return;
         has_value = true;
         boolean = boolean && (text == "true" || text == "false");
-        if (numeric) {
-            std::string_view digits(text);
-            if (digits.starts_with('-') || digits.starts_with('+')) {
-                digits.remove_prefix(1);
-            }
-            const bool padded =
-                digits.size() > 1 && digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9';
-            std::int64_t value{};
-            if (!padded && decimal_integer(text, value) == std::errc{}) {
-                large_integer =
-                    large_integer || value > exact_integer_limit || value < -exact_integer_limit;
-            } else if (!padded && text.find_first_of(".eE") != std::string::npos &&
-                       decimal_double(text)) {
-                decimal = true;
-            } else {
-                numeric = false;
-            }
-        }
-        if (!numeric && !boolean) {
-            return DataType::string;
-        }
+        if (!numeric)
+            return;
+        std::string_view digits(text);
+        if (digits.starts_with('-') || digits.starts_with('+'))
+            digits.remove_prefix(1);
+        const bool padded =
+            digits.size() > 1 && digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9';
+        constexpr std::int64_t exact_integer_limit = 1LL << 53;
+        std::int64_t value{};
+        if (!padded && decimal_integer(text, value) == std::errc{})
+            large_integer =
+                large_integer || value > exact_integer_limit || value < -exact_integer_limit;
+        else if (!padded && text.find_first_of(".eE") != std::string::npos && decimal_double(text))
+            decimal = true;
+        else
+            numeric = false;
     }
-    if (!has_value) {
+
+    [[nodiscard]] DataType type() const {
+        if (!has_value)
+            return DataType::string;
+        if (boolean)
+            return DataType::boolean;
+        if (numeric && !(decimal && large_integer))
+            return decimal ? DataType::double_precision : DataType::int64;
         return DataType::string;
     }
-    if (boolean) {
-        return DataType::boolean;
+};
+
+DataType infer_type(const std::vector<std::string>& values) {
+    TypeInference inference;
+    for (const auto& text : values)
+        inference.accept(text);
+    return inference.type();
+}
+
+void check_width(std::size_t actual, std::size_t expected, std::size_t record) {
+    if (actual != expected)
+        throw Error(ErrorCode::invalid_csv, "record " + std::to_string(record) + ": expected " +
+                                                std::to_string(expected) + " fields, found " +
+                                                std::to_string(actual));
+}
+
+Schema read_header(CsvRecords& records, std::vector<std::string>& fields) {
+    if (!records.next(fields))
+        throw Error(ErrorCode::invalid_csv, "record 1: CSV is missing a header");
+    return header_schema(fields);
+}
+
+Value typed_value(std::string& text, const ColumnDefinition& column, std::size_t record,
+                  std::size_t field, bool nullable_empty) {
+    if (column.type != DataType::string && text.empty() && column.nullable && nullable_empty)
+        return {};
+    switch (column.type) {
+    case DataType::string:
+        return std::move(text);
+    case DataType::int64:
+        return parse_int64(text, record, field, column);
+    case DataType::double_precision:
+        return parse_double(text, record, field, column);
+    case DataType::boolean:
+        return parse_boolean(text, record, field, column);
     }
-    if (numeric && !(decimal && large_integer)) {
-        return decimal ? DataType::double_precision : DataType::int64;
-    }
-    return DataType::string;
+    throw Error(ErrorCode::invalid_schema, "unknown CSV column type");
 }
 
 Table inferred_table(const Schema& schema, std::vector<Column::Storage> buffers) {
@@ -265,11 +299,7 @@ bool CsvRecords::next(std::vector<std::string>& fields) {
 Table read_csv(std::istream& input, const Schema* explicit_schema, bool infer) {
     CsvRecords records(input);
     std::vector<std::string> fields;
-    if (!records.next(fields)) {
-        throw Error(ErrorCode::invalid_csv, "record 1: CSV is missing a header");
-    }
-
-    auto schema = header_schema(fields);
+    auto schema = read_header(records, fields);
     if (explicit_schema != nullptr) {
         check_header(schema, *explicit_schema);
         schema = *explicit_schema;
@@ -283,12 +313,7 @@ Table read_csv(std::istream& input, const Schema* explicit_schema, bool infer) {
 
     while (records.next(fields)) {
         const auto record = records.record_number();
-        if (fields.size() != buffers.size()) {
-            throw Error(ErrorCode::invalid_csv, "record " + std::to_string(record) + ": expected " +
-                                                    std::to_string(buffers.size()) +
-                                                    " fields, found " +
-                                                    std::to_string(fields.size()));
-        }
+        check_width(fields.size(), buffers.size(), record);
         for (std::size_t index = 0; index < buffers.size(); ++index) {
             append_value(buffers[index], fields[index], record, index + 1, definitions[index]);
         }
@@ -312,6 +337,73 @@ Table read_csv_file(const std::filesystem::path& path, const Schema* schema, boo
     }
     try {
         return read_csv(input, schema, infer);
+    } catch (const Error& error) {
+        throw Error(error.code(), path.string() + ": " + error.what());
+    }
+}
+
+std::size_t read_csv_chunks(const std::filesystem::path& path, const Schema* explicit_schema,
+                            bool infer, bool nullable_empty,
+                            const std::function<void(Table)>& consume) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw Error(ErrorCode::file_open, "cannot open CSV file '" + path.string() + "'");
+    try {
+        std::vector<std::string> fields;
+        CsvRecords records(input);
+        auto schema = read_header(records, fields);
+        if (explicit_schema) {
+            check_header(schema, *explicit_schema);
+            schema = *explicit_schema;
+        }
+        if (infer && !explicit_schema) {
+            std::vector<TypeInference> columns(schema.size());
+            while (records.next(fields)) {
+                check_width(fields.size(), schema.size(), records.record_number());
+                for (std::size_t column = 0; column < columns.size(); ++column)
+                    columns[column].accept(fields[column]);
+            }
+            std::vector<ColumnDefinition> definitions(schema.columns().begin(),
+                                                      schema.columns().end());
+            for (std::size_t column = 0; column < columns.size(); ++column)
+                definitions[column].type = columns[column].type();
+            input.clear();
+            if (!input.seekg(0))
+                throw Error(ErrorCode::file_read, "type inference requires a seekable CSV file");
+            records.reset_record_number();
+            const auto header = read_header(records, fields);
+            check_header(header, schema);
+            schema = Schema(std::move(definitions));
+        }
+        TableBuilder builder(schema);
+        std::vector<Value> row(schema.size());
+        std::size_t count = 0;
+        std::size_t rows = 0;
+        std::size_t bytes = 0;
+        while (records.next(fields)) {
+            const auto record = records.record_number();
+            check_width(fields.size(), schema.size(), record);
+            for (std::size_t column = 0; column < fields.size(); ++column) {
+                row[column] =
+                    typed_value(fields[column], schema.columns()[column], record, column + 1,
+                                nullable_empty || (infer && !explicit_schema));
+            }
+            const auto size = row_memory(row);
+            if (count != 0 &&
+                (count == segment_rows || size > segment_bytes - std::min(bytes, segment_bytes))) {
+                consume(std::move(builder).finish());
+                builder = TableBuilder(schema);
+                count = 0;
+                bytes = 0;
+            }
+            builder.append(row);
+            bytes += size;
+            ++count;
+            ++rows;
+        }
+        if (count != 0 || rows == 0)
+            consume(std::move(builder).finish());
+        return rows;
     } catch (const Error& error) {
         throw Error(error.code(), path.string() + ": " + error.what());
     }
