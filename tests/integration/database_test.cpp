@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -571,6 +572,547 @@ TEST(Database, SpillsStableSortsAndHashJoinsWithinQueryBudgets) {
     expect_error([&] { (void)database.execute("SELECT SUM(id) FROM events", no_memory); },
                  ErrorCode::resource_limit, "memory");
     EXPECT_TRUE(std::filesystem::is_empty(budget.temp_directory));
+}
+
+TEST(Database, PersistsFixedVectorsAndRanksFilteredNeighbors) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto fixture = temp.path() / "vectors.csv";
+    {
+        Database database(path);
+        (void)database.execute(
+            "CREATE TABLE documents (id BIGINT, topic TEXT, embedding DOUBLE[3])");
+        EXPECT_EQ(database
+                      .execute("INSERT INTO documents VALUES (1,'animals',[1,0,0]), "
+                               "(2,'animals', array_value(1,1,0)::FLOAT[3]), "
+                               "(3,'other',[1,0,0]), (4,'animals',NULL)")
+                      .affected_rows,
+                  4U);
+        std::ofstream out(fixture);
+        out << "id,topic,embedding\n5,animals,\"[2,0,0]\"\n";
+    }
+
+    Database reopened(path);
+    ASSERT_EQ(reopened.import_csv("documents", fixture, {.schema = std::nullopt, .append = true}),
+              1U);
+    const auto result = reopened.execute(
+        "SELECT id, embedding, array_cosine_distance(embedding,[1,0,0]) AS distance "
+        "FROM documents WHERE topic='animals' AND embedding IS NOT NULL "
+        "ORDER BY distance, id LIMIT 3");
+    ASSERT_EQ(result.rows.size(), 3U);
+    EXPECT_EQ(result.columns[1].type, DataType::vector);
+    EXPECT_EQ(result.rows[0], (std::vector<Value>{integer(1), DenseVector({1, 0, 0}), 0.0}));
+    EXPECT_EQ(result.rows[1][0], integer(5));
+    EXPECT_EQ(result.rows[2][0], integer(2));
+    EXPECT_NEAR(std::get<double>(result.rows[2][2]), 1 - std::sqrt(0.5), 1e-14);
+    EXPECT_EQ(reopened.execute("DESCRIBE documents").rows[2][1], text("vector(3)"));
+
+    expect_error([&] { (void)reopened.execute("UPDATE documents SET embedding=[1,0] WHERE id=2"); },
+                 ErrorCode::constraint, "dimensions");
+    expect_error([&] { (void)reopened.execute("SELECT array_distance([1,0], [1])"); },
+                 ErrorCode::invalid_value, "dimensions");
+    expect_error([&] { (void)reopened.execute("SELECT CAST('[1,NaN]' AS VECTOR(2))"); },
+                 ErrorCode::invalid_value);
+    expect_error([&] { (void)reopened.execute("SELECT [1,NULL]"); }, ErrorCode::invalid_value);
+    EXPECT_EQ(reopened.execute("SELECT COUNT(*) FROM documents").rows, (Rows{{integer(5)}}));
+    reopened.backup(temp.path() / "backup");
+    Database restored(temp.path() / "backup");
+    EXPECT_EQ(
+        restored.execute("SELECT DISTINCT embedding FROM documents ORDER BY embedding").rows.size(),
+        4U);
+    EXPECT_EQ(restored
+                  .execute("SELECT array_distance([3,4],[0,0]), "
+                           "array_inner_product([1,2],[3,4]), "
+                           "array_negative_inner_product([1,2],[3,4]), "
+                           "vector_dims(vector_normalize([3,4])), "
+                           "array_cosine_similarity([0,0],[1,0])")
+                  .rows,
+              (Rows{{5.0, 11.0, -11.0, integer(2), null}}));
+}
+
+TEST(Database, SpillsVectorSortAndPreservesTypedCsv) {
+    const TempDirectory temp;
+    const auto fixture = temp.path() / "embeddings.csv";
+    {
+        std::ofstream out(fixture);
+        out << "id,embedding\n";
+        for (int id = 0; id < 650; ++id)
+            out << id << ",\"[" << id << ",1,2]\"\n";
+    }
+    const Schema schema({{"id", DataType::int64}, {"embedding", DataType::vector, true, 3}});
+    Database database;
+    ASSERT_EQ(database.import_csv("items", fixture, {.schema = schema}), 650U);
+    const auto statement = "SELECT CAST(embedding AS TEXT), embedding FROM items "
+                           "ORDER BY vector_l2_distance(embedding,[0,1,2]) LIMIT 2 OFFSET 500";
+    const auto normal = database.execute(statement);
+    const auto spilled = database.execute(
+        statement, {.max_memory_bytes = 64U * 1024U, .temp_directory = temp.path() / "scratch"});
+    EXPECT_EQ(spilled.rows, normal.rows);
+    EXPECT_EQ(spilled.rows[0][0], text("[500,1,2]"));
+    EXPECT_GT(spilled.metrics.spill_bytes_written, 0U);
+}
+
+TEST(Database, CombinesSetsWithMultiplicityPrecedenceAndOuterLimits) {
+    Database database;
+    const auto prefix = "WITH a AS (SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT NULL), "
+                        "b AS (SELECT 1 AS x UNION ALL SELECT NULL UNION ALL SELECT NULL) ";
+    EXPECT_EQ(database
+                  .execute(std::string(prefix) +
+                           "SELECT x FROM a INTERSECT ALL SELECT x FROM b ORDER BY x")
+                  .rows,
+              (Rows{{integer(1)}, {null}}));
+    EXPECT_EQ(
+        database.execute(std::string(prefix) + "SELECT x FROM a EXCEPT ALL SELECT x FROM b").rows,
+        (Rows{{integer(1)}}));
+    EXPECT_EQ(database
+                  .execute(std::string(prefix) +
+                           "SELECT x FROM a UNION SELECT x FROM b ORDER BY 1 LIMIT 1 OFFSET 1")
+                  .rows,
+              (Rows{{null}}));
+    EXPECT_EQ(database.execute("SELECT 1 AS x UNION SELECT 2 INTERSECT SELECT 3").rows,
+              (Rows{{integer(1)}}));
+    EXPECT_TRUE(database.execute("(SELECT 1 AS x UNION SELECT 2) INTERSECT SELECT 3").rows.empty());
+    EXPECT_EQ(database.execute("SELECT 1 AS x UNION ALL SELECT 2.5 ORDER BY x DESC").rows,
+              (Rows{{2.5}, {1.0}}));
+    EXPECT_EQ(database.execute("SELECT [0,1] AS x UNION SELECT [-0.0,1]").rows,
+              (Rows{{DenseVector({0, 1})}}));
+    EXPECT_EQ(
+        database.execute("CREATE TABLE combined AS SELECT 1 AS x UNION ALL SELECT 2").affected_rows,
+        2U);
+    EXPECT_EQ(database.execute("INSERT INTO combined SELECT 3 UNION SELECT 3").affected_rows, 1U);
+    EXPECT_EQ(database.execute("SELECT SUM(x) FROM combined").rows, (Rows{{integer(6)}}));
+    expect_error([&] { (void)database.execute("SELECT 1 UNION SELECT 2,3"); },
+                 ErrorCode::sql_semantic);
+    expect_error([&] { (void)database.execute("SELECT 1 UNION SELECT '2'"); },
+                 ErrorCode::sql_semantic);
+    const auto plan = database.execute("EXPLAIN SELECT 1 UNION ALL SELECT 2");
+    EXPECT_EQ(plan.metrics.rows_scanned, 0U);
+    EXPECT_NE(std::ranges::find(plan.rows, std::vector<Value>{text("  Union all")}),
+              plan.rows.end());
+}
+
+TEST(Database, PreservesUnmatchedRowsInRightAndFullJoins) {
+    Database database;
+    (void)database.execute(
+        "CREATE TABLE a AS SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT NULL");
+    (void)database.execute(
+        "CREATE TABLE b AS SELECT 2 AS id UNION ALL SELECT 3 UNION ALL SELECT NULL");
+    (void)database.execute("CREATE TABLE c AS SELECT 3 AS id UNION ALL SELECT 4");
+    EXPECT_EQ(
+        database.execute("SELECT a.id,b.id FROM a FULL OUTER JOIN b ON a.id=b.id ORDER BY 1,2")
+            .rows,
+        (Rows{{integer(1), null},
+              {integer(2), integer(2)},
+              {null, integer(3)},
+              {null, null},
+              {null, null}}));
+    EXPECT_EQ(database
+                  .execute("SELECT a.id,b.id FROM a RIGHT JOIN b ON a.id=b.id "
+                           "WHERE a.id IS NULL ORDER BY 2")
+                  .rows,
+              (Rows{{null, integer(3)}, {null, null}}));
+    EXPECT_EQ(database
+                  .execute("SELECT a.id,b.id,c.id FROM a FULL JOIN b ON a.id=b.id "
+                           "FULL JOIN c ON b.id=c.id ORDER BY 1,2,3 LIMIT 4")
+                  .rows,
+              (Rows{{integer(1), null, null},
+                    {integer(2), integer(2), null},
+                    {null, integer(3), integer(3)},
+                    {null, null, integer(4)}}));
+    EXPECT_EQ(database.execute("SELECT COUNT(*) FROM a CROSS JOIN c").rows, (Rows{{integer(6)}}));
+    EXPECT_EQ(database
+                  .execute("SELECT b.id FROM (SELECT * FROM a LIMIT 0) a "
+                           "RIGHT JOIN b ON a.id < b.id ORDER BY b.id")
+                  .rows,
+              (Rows{{integer(2)}, {integer(3)}, {null}}));
+    const auto spilled =
+        database.execute("SELECT a.id,b.id FROM a FULL JOIN b ON a.id=b.id ORDER BY 1,2",
+                         {.max_memory_bytes = 16U * 1024U});
+    EXPECT_EQ(
+        spilled.rows,
+        database.execute("SELECT a.id,b.id FROM a FULL JOIN b ON a.id=b.id ORDER BY 1,2").rows);
+}
+
+TEST(Database, RanksRowsAndVectorNeighborsWithinPartitions) {
+    Database database;
+    (void)database.execute(
+        "CREATE TABLE sample (id INT64, category TEXT, score INT64, embedding VECTOR(2))");
+    (void)database.execute("INSERT INTO sample VALUES (1,'a',20,[1,0]),(2,'a',20,[1,1]),"
+                           "(3,'a',10,[0,1]),(4,'b',NULL,[1,0]),(5,'b',5,[0,1])");
+    const auto ranks = database.execute(
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY category ORDER BY score DESC, id), "
+        "RANK() OVER (PARTITION BY category ORDER BY score DESC NULLS LAST), "
+        "DENSE_RANK() OVER (PARTITION BY category ORDER BY score DESC NULLS LAST) "
+        "FROM sample ORDER BY id");
+    EXPECT_EQ(ranks.rows, (Rows{{integer(1), integer(1), integer(1), integer(1)},
+                                {integer(2), integer(2), integer(1), integer(1)},
+                                {integer(3), integer(3), integer(3), integer(2)},
+                                {integer(4), integer(2), integer(2), integer(2)},
+                                {integer(5), integer(1), integer(1), integer(1)}}));
+    const auto closest = database.execute(
+        "WITH nearest AS (SELECT id, ROW_NUMBER() OVER "
+        "(PARTITION BY category ORDER BY array_cosine_distance(embedding,[1,0]), id) AS pos "
+        "FROM sample WHERE id>1) SELECT id FROM nearest WHERE pos=1 ORDER BY id");
+    EXPECT_EQ(closest.rows, (Rows{{integer(2)}, {integer(4)}}));
+    EXPECT_EQ(
+        database
+            .execute("SELECT id FROM sample ORDER BY ROW_NUMBER() OVER (ORDER BY id DESC) LIMIT 2")
+            .rows,
+        (Rows{{integer(5)}, {integer(4)}}));
+    EXPECT_EQ(database.execute("SELECT ROW_NUMBER() OVER (), RANK() OVER ()").rows,
+              (Rows{{integer(1), integer(1)}}));
+    EXPECT_TRUE(
+        database.execute("SELECT ROW_NUMBER() OVER () FROM sample WHERE id=0").rows.empty());
+    expect_error(
+        [&] { (void)database.execute("SELECT id FROM sample WHERE ROW_NUMBER() OVER ()=1"); },
+        ErrorCode::sql_semantic);
+    EXPECT_EQ(database.execute("SELECT ROW_NUMBER() OVER (), SUM(score) FROM sample").rows,
+              (Rows{{integer(1), integer(55)}}));
+    expect_error(
+        [&] {
+            (void)database.execute("SELECT ROW_NUMBER() OVER () FROM sample",
+                                   {.max_memory_bytes = 24});
+        },
+        ErrorCode::resource_limit);
+}
+
+TEST(Database, EvaluatesScalarExistsAndMembershipSubqueries) {
+    Database database;
+    (void)database.execute("CREATE TABLE items (id INT64, label TEXT)");
+    (void)database.execute("INSERT INTO items VALUES (1,'one'),(2,'two'),(3,NULL)");
+    const auto combined = database.execute(
+        "WITH selected AS (SELECT id FROM items WHERE id<3) "
+        "SELECT id, (SELECT MAX(id) FROM selected), id IN (SELECT id FROM selected) FROM items "
+        "WHERE EXISTS (SELECT 1/0 FROM selected) ORDER BY id");
+    EXPECT_EQ(combined.rows, (Rows{{integer(1), integer(2), Boolean::true_value},
+                                   {integer(2), integer(2), Boolean::true_value},
+                                   {integer(3), integer(2), Boolean::false_value}}));
+    const auto nulls = database.execute(
+        "SELECT (SELECT id FROM items WHERE id<0), "
+        "'one' IN (SELECT label FROM items), 'missing' IN (SELECT label FROM items), "
+        "NULL IN (SELECT id FROM items WHERE id<0), 9 NOT IN (SELECT id FROM items), "
+        "EXISTS (SELECT id,label FROM items LIMIT 0)");
+    EXPECT_EQ(nulls.rows, (Rows{{Value{}, Boolean::true_value, Value{}, Boolean::false_value,
+                                Boolean::true_value, Boolean::false_value}}));
+    EXPECT_EQ(database.execute("SELECT id FROM items WHERE id=(SELECT id FROM items ORDER BY id "
+                               "DESC LIMIT 1)").rows, (Rows{{integer(3)}}));
+    expect_error([&] { (void)database.execute("SELECT (SELECT id FROM items)"); },
+                 ErrorCode::sql_semantic, "more than one row");
+    expect_error([&] { (void)database.execute("SELECT (SELECT id,label FROM items)"); },
+                 ErrorCode::sql_semantic, "one column");
+    expect_error([&] {
+        (void)database.execute("SELECT id FROM items WHERE id IN (SELECT id FROM items)",
+                               {.max_scan_rows = 5});
+    }, ErrorCode::resource_limit, "row scan limit");
+    EXPECT_EQ(database.execute("SELECT CASE WHEN 1=0 THEN (SELECT 1/0) ELSE 9 END").rows,
+              (Rows{{integer(9)}}));
+    const auto correlated = database.execute(
+        "SELECT a.id, (SELECT COUNT(*) FROM items b WHERE b.id<=a.id), "
+        "EXISTS (SELECT 1 FROM items b WHERE b.id=a.id AND b.label IS NULL), "
+        "a.id IN (SELECT b.id FROM items b WHERE b.id<=a.id) FROM items a ORDER BY a.id",
+        {.max_memory_bytes = 16384, .threads = 4});
+    EXPECT_EQ(correlated.rows, (Rows{{integer(1), integer(1), Boolean::false_value, Boolean::true_value},
+                                     {integer(2), integer(2), Boolean::false_value, Boolean::true_value},
+                                     {integer(3), integer(3), Boolean::true_value, Boolean::true_value}}));
+}
+
+TEST(Database, PublishesTransactionsAcrossTablesAndRefreshesExistingHandles) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    Database writer(path);
+    Database reader(path);
+    (void)writer.execute_script(
+        "CREATE TABLE a (id INT64); CREATE TABLE b (id INT64); "
+        "INSERT INTO a VALUES (1); INSERT INTO b VALUES (2)");
+    (void)writer.execute("BEGIN TRANSACTION");
+    (void)writer.execute("UPDATE a SET id=11");
+    (void)writer.execute("UPDATE b SET id=12");
+    const std::string read = "SELECT a.id,b.id FROM a CROSS JOIN b";
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    EXPECT_EQ(reader.execute(read).rows, (Rows{{integer(1), integer(2)}}));
+    expect_error([&] { (void)reader.execute("INSERT INTO a VALUES (9)"); },
+                 ErrorCode::database_busy);
+    (void)writer.execute("COMMIT");
+    EXPECT_EQ(reader.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    {
+        Database abandoned(path);
+        (void)abandoned.execute("BEGIN");
+        (void)abandoned.execute_script("DROP TABLE a; CREATE TABLE c (id INT64);");
+        EXPECT_EQ(abandoned.execute("SHOW TABLES").rows,
+                  (Rows{{text("b")}, {text("c")}}));
+    }
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    (void)reader.execute_script("BEGIN; DELETE FROM b; ROLLBACK;");
+    (void)reader.execute_script("BEGIN; UPDATE b SET id=22; COMMIT;");
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(22)}}));
+    Database reopened(path);
+    reopened.verify();
+    reopened.backup(temp.path() / "backup");
+    EXPECT_EQ(Database(temp.path() / "backup").execute(read).rows,
+              (Rows{{integer(11), integer(22)}}));
+
+    Database memory;
+    EXPECT_EQ(memory.execute_script("CREATE TABLE t (label TEXT); BEGIN; INSERT INTO t "
+                                    "VALUES ('text;inside'); COMMIT; SELECT label FROM t;").rows,
+              (Rows{{text("text;inside")}}));
+    (void)memory.execute_script("BEGIN; DELETE FROM t; ROLLBACK;");
+    EXPECT_EQ(memory.execute("SELECT label FROM t").rows, (Rows{{text("text;inside")}}));
+    expect_error([&] { (void)memory.execute_script("BEGIN; DELETE FROM t;"); },
+                 ErrorCode::sql_semantic, "must end");
+    EXPECT_EQ(memory.execute("SELECT label FROM t").rows, (Rows{{text("text;inside")}}));
+    expect_error([&] { (void)memory.execute("COMMIT"); }, ErrorCode::sql_semantic, "no transaction");
+}
+
+TEST(Database, EvaluatesAggregateAndValueWindowsOverFrames) {
+    Database database;
+    (void)database.execute("CREATE TABLE scores (id INT64, kind TEXT, bucket INT64, score INT64)");
+    (void)database.execute("INSERT INTO scores VALUES (1,'a',1,10),(2,'a',1,20),(3,'a',2,NULL),"
+                           "(4,'a',3,40),(5,'b',1,NULL),(6,'b',2,5)");
+    const auto frames = database.execute(
+        "SELECT id, SUM(score) OVER (PARTITION BY kind ORDER BY bucket), "
+        "AVG(score) OVER (PARTITION BY kind ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), "
+        "COUNT(*) OVER (PARTITION BY kind ORDER BY bucket GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW), "
+        "COUNT(score) OVER (ORDER BY id ROWS BETWEEN 9 FOLLOWING AND 10 FOLLOWING) "
+        "FROM scores ORDER BY id");
+    EXPECT_EQ(frames.rows, (Rows{{integer(1), integer(30), 15.0, integer(2), integer(0)},
+                                 {integer(2), integer(30), 15.0, integer(2), integer(0)},
+                                 {integer(3), integer(30), 30.0, integer(3), integer(0)},
+                                 {integer(4), integer(70), 40.0, integer(2), integer(0)},
+                                 {integer(5), Value{}, 5.0, integer(1), integer(0)},
+                                 {integer(6), integer(5), 5.0, integer(2), integer(0)}}));
+    const auto endpoints = database.execute(
+        "SELECT MIN(score) OVER (PARTITION BY kind), MAX(score) OVER (PARTITION BY kind), "
+        "FIRST_VALUE(score) OVER (PARTITION BY kind ORDER BY id ROWS CURRENT ROW), "
+        "LAST_VALUE(score) OVER (PARTITION BY kind ORDER BY id "
+        "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM scores ORDER BY id");
+    EXPECT_EQ(endpoints.rows, (Rows{{integer(10), integer(40), integer(10), integer(40)},
+                                    {integer(10), integer(40), integer(20), integer(40)},
+                                    {integer(10), integer(40), Value{}, integer(40)},
+                                    {integer(10), integer(40), integer(40), integer(40)},
+                                    {integer(5), integer(5), Value{}, integer(5)},
+                                    {integer(5), integer(5), integer(5), integer(5)}}));
+    const auto grouped = database.execute(
+        "SELECT kind, SUM(SUM(score)) OVER (ORDER BY kind) AS running, "
+        "RANK() OVER (ORDER BY SUM(score) DESC) AS position FROM scores GROUP BY kind "
+        "HAVING COUNT(*)>=2 QUALIFY position<=2 ORDER BY kind");
+    EXPECT_EQ(grouped.rows, (Rows{{text("a"), integer(70), integer(1)},
+                                  {text("b"), integer(75), integer(2)}}));
+    EXPECT_TRUE(database.execute("SELECT COUNT(*) FROM scores "
+                                 "QUALIFY ROW_NUMBER() OVER ()=2").rows.empty());
+    expect_error([&] { (void)database.execute("SELECT SUM(score) OVER (ORDER BY id RANGE 1 PRECEDING) "
+                                             "FROM scores"); },
+                 ErrorCode::sql_semantic, "RANGE");
+    expect_error([&] { (void)database.execute("SELECT SUM(score) OVER (ROWS BETWEEN CURRENT ROW AND "
+                                             "UNBOUNDED PRECEDING) FROM scores"); },
+                 ErrorCode::sql_semantic, "boundaries");
+    expect_error([&] { (void)database.execute("SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM scores"); },
+                 ErrorCode::sql_semantic, "windows");
+}
+
+TEST(Database, FiltersAggregatesAndChecksWindowOverflowPerFrame) {
+    Database database;
+    (void)database.execute("CREATE TABLE points (id INT64, score INT64)");
+    (void)database.execute("INSERT INTO points VALUES (1,9223372036854775807),(2,1),(3,-1),(4,NULL)");
+    const auto filtered = database.execute(
+        "SELECT COUNT(*) FILTER (WHERE id<3), COUNT(*) FILTER (WHERE id>3), "
+        "SUM(100/(id-1)) FILTER (WHERE id=2), COUNT(DISTINCT score) FILTER (WHERE id>1) "
+        "FROM points WHERE id>0", {.threads = 4});
+    EXPECT_EQ(filtered.rows, (Rows{{integer(2), integer(1), integer(100), integer(2)}}));
+    EXPECT_EQ(database.execute("SELECT COUNT(*) filter FROM points").rows, (Rows{{integer(4)}}));
+    const auto windows = database.execute(
+        "SELECT SUM(score) FILTER (WHERE id>1) OVER (ORDER BY id), "
+        "SUM(score) OVER (ORDER BY id ROWS CURRENT ROW), "
+        "COUNT(*) FILTER (WHERE id=2) OVER (ORDER BY id ROWS 1 PRECEDING) FROM points ORDER BY id");
+    EXPECT_EQ(windows.rows, (Rows{{Value{}, integer(9223372036854775807LL), integer(0)},
+                                  {integer(1), integer(1), integer(1)},
+                                  {integer(0), integer(-1), integer(1)},
+                                  {integer(0), Value{}, integer(0)}}));
+    expect_error([&] { (void)database.execute("SELECT SUM(score) OVER (ORDER BY id) FROM points"); },
+                 ErrorCode::arithmetic, "overflow");
+    expect_error([&] { (void)database.execute("SELECT COUNT(*) FILTER (WHERE score) FROM points"); },
+                 ErrorCode::sql_semantic);
+}
+
+TEST(Database, SearchesPersistentIvfListsAndDetectsStaleIndexes) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    const auto fixture = temp.path() / "items.csv";
+    {
+        std::ofstream out(fixture);
+        out << "id,category,embedding\n";
+        for (int id = 0; id < 30; ++id)
+            out << id << ",a,\"[1,0]\"\n";
+        for (int id = 30; id < 60; ++id)
+            out << id << ",b,\"[0,1]\"\n";
+        for (int id = 60; id < 90; ++id)
+            out << id << ",c,\"[-1,0]\"\n";
+    }
+    const Schema schema({{"id", DataType::int64},
+                         {"category", DataType::string},
+                         {"embedding", DataType::vector, true, 2}});
+    const std::string ddl =
+        "INDEX search ON items USING IVF (embedding) WITH (lists=3, metric='cosine')";
+    {
+        Database database(path);
+        ASSERT_EQ(database.import_csv("items", fixture, {.schema = schema}), 90U);
+        EXPECT_EQ(database.execute("CREATE " + ddl).affected_rows, 90U);
+        (void)database.execute(
+            "CREATE INDEX metric_l2 ON items USING IVF (embedding) WITH (lists=3, metric='l2')");
+    }
+    Database reopened(path);
+    const std::string base =
+        "SELECT id, array_cosine_distance(embedding,[1,0]) AS distance "
+        "FROM items WHERE category='a' AND id>=3 ORDER BY distance, id LIMIT 4";
+    const auto exact = reopened.execute(base);
+    const auto indexed = reopened.execute(base + " APPROXIMATE USING INDEX search PROBES 1");
+    EXPECT_EQ(indexed.rows, exact.rows);
+    EXPECT_EQ(indexed.metrics.vector_candidates, 30U);
+    EXPECT_EQ(indexed.metrics.vector_lists_probed, 1U);
+    EXPECT_GT(indexed.metrics.vector_index_bytes, 0U);
+    EXPECT_LT(indexed.metrics.rows_scanned, exact.metrics.rows_scanned);
+    EXPECT_EQ(reopened.execute(base + " APPROXIMATE USING INDEX search PROBES 3").rows, exact.rows);
+    EXPECT_EQ(reopened
+                  .execute("SELECT id FROM items ORDER BY array_cosine_similarity(embedding,[0,1]) "
+                           "DESC, id LIMIT 1 APPROXIMATE USING INDEX search PROBES 1")
+                  .rows,
+              (Rows{{integer(30)}}));
+    EXPECT_EQ(reopened
+                  .execute("SELECT id FROM items ORDER BY array_distance([0,1],embedding), id "
+                           "LIMIT 1 APPROXIMATE USING INDEX metric_l2 PROBES 1")
+                  .rows,
+              (Rows{{integer(30)}}));
+    EXPECT_EQ(
+        reopened.execute("EXPLAIN " + base + " APPROXIMATE USING INDEX search PROBES 1").rows[0][0],
+        text("IVF search (1/3 lists)"));
+    EXPECT_EQ(reopened.execute("SHOW INDEXES").rows[1][5], text("ready"));
+    expect_error(
+        [&] { (void)reopened.execute(base + " APPROXIMATE USING INDEX metric_l2 PROBES 1"); },
+        ErrorCode::sql_semantic, "metric");
+    expect_error([&] { (void)reopened.execute(base + " APPROXIMATE USING INDEX search PROBES 4"); },
+                 ErrorCode::sql_semantic, "probes");
+    expect_error(
+        [&] {
+            (void)reopened.execute(base + " APPROXIMATE USING INDEX search PROBES 1",
+                                   {.max_scan_rows = 5});
+        },
+        ErrorCode::resource_limit, "row scan limit");
+    expect_error(
+        [&] {
+            (void)reopened.execute("CREATE OR REPLACE INDEX search ON items USING IVF "
+                                   "(embedding) WITH (lists=100)");
+        },
+        ErrorCode::constraint);
+    EXPECT_EQ(reopened.execute(base + " APPROXIMATE USING INDEX search PROBES 1").rows, exact.rows);
+
+    (void)reopened.execute(
+        "INSERT INTO items VALUES (100,'a',[1,0.1]),(101,'a',NULL),(102,'a',[0,0])");
+    {
+        std::ofstream out(fixture);
+        out << "id,category,embedding\n103,b,\"[0,1]\"\n";
+    }
+    ASSERT_EQ(reopened.import_csv("items", fixture, {.schema = schema, .append = true}), 1U);
+
+    Database appended(path);
+    const std::string partial = " APPROXIMATE USING INDEX search PROBES 1";
+    const std::string latest = "SELECT id FROM items WHERE category='a' AND id>=100 "
+                               "ORDER BY array_cosine_distance(embedding,[1,0.1]), id LIMIT 10";
+    EXPECT_EQ(appended.execute("SHOW INDEXES").rows[1][5], text("append_pending"));
+    const auto combined = appended.execute(latest + partial);
+    EXPECT_EQ(combined.rows, (Rows{{integer(100)}}));
+    EXPECT_EQ(combined.metrics.vector_candidates, 30U);
+    EXPECT_EQ(combined.metrics.vector_tail_rows_scanned, 4U);
+    EXPECT_EQ(combined.metrics.rows_scanned, 34U);
+    EXPECT_EQ(appended.execute("EXPLAIN " + latest + partial).rows[0][0],
+              text("IVF search (1/3 lists, 4 appended rows scanned exactly)"));
+    expect_error(
+        [&] { (void)appended.execute(latest + partial, {.max_scan_rows = 33}); },
+        ErrorCode::resource_limit, "row scan limit");
+    expect_error(
+        [&] { (void)appended.execute("REFRESH INDEX search", {.max_scan_rows = 3}); },
+        ErrorCode::resource_limit, "row scan limit");
+    EXPECT_EQ(appended.execute(latest + partial).rows, combined.rows);
+    EXPECT_EQ(appended.execute("SHOW INDEXES").rows[1][5], text("append_pending"));
+
+    const auto refresh = appended.execute("REFRESH INDEX search", {.max_scan_rows = 4});
+    EXPECT_EQ(refresh.affected_rows, 2U);
+    EXPECT_EQ(refresh.metrics.rows_scanned, 4U);
+    EXPECT_EQ(appended.execute("SHOW INDEXES").rows[1][5], text("ready"));
+    EXPECT_EQ(appended.execute("REFRESH INDEX search", {.max_scan_rows = 0}).affected_rows, 0U);
+    const auto l2 = appended.execute("REFRESH INDEX metric_l2");
+    EXPECT_EQ(l2.affected_rows, 3U);
+    EXPECT_EQ(l2.metrics.rows_scanned, 4U);
+    (void)appended.execute("INSERT INTO items VALUES (105,'ignored',NULL)");
+    const auto refresh_null = appended.execute("REFRESH INDEX search");
+    EXPECT_EQ(refresh_null.affected_rows, 0U);
+    EXPECT_EQ(refresh_null.metrics.rows_scanned, 1U);
+    EXPECT_EQ(appended.execute("SHOW INDEXES").rows[1][5], text("ready"));
+
+    Database refreshed(path);
+    EXPECT_EQ(refreshed.execute(latest + partial).rows, combined.rows);
+    EXPECT_EQ(refreshed.execute(latest + partial).metrics.vector_tail_rows_scanned, 0U);
+    EXPECT_EQ(refreshed.execute("SELECT id FROM items ORDER BY array_distance(embedding,[0,0]), id "
+                                "LIMIT 1 APPROXIMATE USING INDEX metric_l2 PROBES 1").rows,
+              (Rows{{integer(102)}}));
+    const std::string unfiltered =
+        "SELECT id FROM items ORDER BY array_cosine_distance(embedding,[1,0]),id LIMIT 100";
+    EXPECT_EQ(refreshed.execute(unfiltered + " APPROXIMATE USING INDEX search PROBES 3").rows,
+              refreshed.execute(unfiltered).rows);
+    refreshed.verify();
+
+    (void)reopened.execute("UPDATE items SET embedding=[-1,0] WHERE id=100");
+    EXPECT_EQ(reopened.execute("SHOW INDEXES").rows[1][5], text("stale"));
+    expect_error([&] { (void)reopened.execute(latest + partial); }, ErrorCode::sql_semantic, "stale");
+    expect_error([&] { (void)reopened.execute("REFRESH INDEX search"); },
+                 ErrorCode::sql_semantic, "stale");
+    EXPECT_EQ(reopened.execute("CREATE OR REPLACE " + ddl).affected_rows, 92U);
+    reopened.backup(temp.path() / "backup");
+    Database restored(temp.path() / "backup");
+    EXPECT_TRUE(restored.execute("SHOW INDEXES").rows.empty());
+    EXPECT_EQ(restored.execute(base).rows, reopened.execute(base).rows);
+    {
+        std::fstream file(path / "search.svi", std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(-1, std::ios::end);
+        file.put(1);
+    }
+    (void)reopened.execute("INSERT INTO items VALUES (104,'b',[0,1])");
+    expect_error([&] { (void)reopened.execute("REFRESH INDEX search"); },
+                 ErrorCode::database_format, "vector index");
+    EXPECT_FALSE(std::filesystem::exists(path / ".stratum-index.pending"));
+    EXPECT_EQ(reopened.execute("SHOW INDEXES").rows[1][5], text("append_pending"));
+    expect_error([&] { reopened.verify(); }, ErrorCode::database_format, "vector index");
+    EXPECT_EQ(reopened.execute(base).rows, exact.rows);
+    (void)reopened.execute("DROP INDEX search");
+    (void)reopened.execute("DROP INDEX IF EXISTS search");
+    reopened.verify();
+}
+
+TEST(Database, QualifiesRankingWindowsAndOutputAliases) {
+    Database database;
+    (void)database.execute("CREATE TABLE scores (id INT64, kind TEXT, score INT64)");
+    (void)database.execute("INSERT INTO scores VALUES (0,'a',5),(1,'a',20),(2,'b',10),(3,'b',20)");
+    const auto top = database.execute("SELECT id, 100 / id AS ratio, ROW_NUMBER() OVER (PARTITION "
+                                      "BY kind ORDER BY score DESC) AS position "
+                                      "FROM scores QUALIFY position=1 ORDER BY id");
+    EXPECT_EQ(top.rows, (Rows{{integer(1), integer(100), integer(1)},
+                              {integer(3), integer(33), integer(1)}}));
+    EXPECT_EQ(database
+                  .execute("SELECT id FROM scores WHERE id>0 QUALIFY RANK() OVER (ORDER BY score "
+                           "DESC)=1 ORDER BY id LIMIT 1 OFFSET 1")
+                  .rows,
+              (Rows{{integer(3)}}));
+    EXPECT_EQ(
+        database
+            .execute("SELECT id FROM scores QUALIFY ROW_NUMBER() OVER (ORDER BY id)<=2 OFFSET 1")
+            .rows,
+        (Rows{{integer(1)}}));
+    expect_error([&] { (void)database.execute("SELECT id FROM scores QUALIFY id>0"); },
+                 ErrorCode::sql_semantic, "QUALIFY requires");
+    expect_error(
+        [&] {
+            (void)database.execute("SELECT id AS x, score AS x, ROW_NUMBER() OVER () "
+                                   "FROM scores QUALIFY x=1");
+        },
+        ErrorCode::sql_semantic, "ambiguous");
 }
 
 } // namespace

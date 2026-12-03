@@ -133,6 +133,57 @@ class Statements {
         return changed(0);
     }
 
+    QueryResult operator()(const CreateVectorIndex& create) const {
+        VectorMetric metric;
+        if (create.metric == "cosine")
+            metric = VectorMetric::cosine;
+        else if (create.metric == "l2")
+            metric = VectorMetric::l2;
+        else
+            sql_error("IVF metric must be 'cosine' or 'l2'");
+        const auto result = catalog_.create_index(
+            create.name, create.table, create.column, metric, create.lists, create.replace,
+            options_.max_memory_bytes.value_or(default_index_memory), options_.max_scan_rows);
+        return changed(result.rows, result.visits);
+    }
+
+    QueryResult operator()(const DropIndex& drop) const {
+        catalog_.drop_index(drop.name, drop.if_exists);
+        return changed(0);
+    }
+
+    QueryResult operator()(const RefreshIndex& refresh) const {
+        const auto result = catalog_.refresh_index(
+            refresh.name, options_.max_memory_bytes.value_or(default_index_memory),
+            options_.max_scan_rows);
+        return changed(result.rows, result.visits);
+    }
+
+    QueryResult operator()(ShowIndexes) const {
+        QueryResult result;
+        result.columns = {{"name", DataType::string},   {"table", DataType::string},
+                          {"column", DataType::string}, {"metric", DataType::string},
+                          {"lists", DataType::int64},   {"status", DataType::string}};
+        for (auto& name : catalog_.index_names()) {
+            const auto index =
+                catalog_.open_index(name, options_.max_memory_bytes.value_or(default_index_memory));
+            std::string status = "stale";
+            if (catalog_.contains(index->table())) {
+                const auto table = catalog_.open_scan(index->table());
+                if (table->segmented() &&
+                    index->covered_rows(table->segmented()->manifest()) == index->rows())
+                    status = index->rows() == table->row_count() ? "ready" : "append_pending";
+            }
+            if (!append(result,
+                        {std::move(name), std::string(index->table()), std::string(index->column()),
+                         std::string(index->metric() == VectorMetric::cosine ? "cosine" : "l2"),
+                         static_cast<std::int64_t>(index->lists()),
+                         std::move(status)}))
+                break;
+        }
+        return result;
+    }
+
     QueryResult operator()(Insert insert) const {
         const auto lock = catalog_.lock_writer();
         const Schema schema = catalog_.open_scan(insert.table)->schema();
@@ -267,7 +318,11 @@ class Statements {
                           {"type", DataType::string},
                           {"nullable", DataType::boolean}};
         for (const auto& column : scan->schema().columns()) {
-            if (!append(result, {column.name, std::string(type_name(column.type)),
+            auto type = std::string(type_name(column.type));
+            if (column.dimensions != 0)
+                type += "(" + std::to_string(column.dimensions) + ")";
+
+            if (!append(result, {column.name, std::move(type),
                                  column.nullable ? Boolean::true_value : Boolean::false_value}))
                 break;
         }
@@ -312,9 +367,78 @@ class Statements {
 struct Database::Impl {
     Impl() = default;
     explicit Impl(const std::filesystem::path& directory) : catalog(directory) {}
+    ~Impl() { discard_transaction(); }
+
+    [[nodiscard]] Catalog& active() {
+        if (transaction)
+            return *transaction;
+        catalog.refresh();
+        return catalog;
+    }
+
+    void discard_transaction() noexcept {
+        transaction.reset();
+        if (!staged.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(staged, error);
+            staged.clear();
+        }
+        writer.reset();
+    }
+
+    QueryResult execute(Statement statement, const QueryOptions& options) {
+        if (const auto* command = std::get_if<TransactionStatement>(&statement)) {
+            if (*command == TransactionStatement::begin) {
+                if (transaction)
+                    sql_error("a transaction is already active");
+                if (catalog.persistent()) {
+                    writer = catalog.lock_writer();
+                    try {
+                        staged = catalog.stage_generation();
+                        transaction = std::make_unique<Catalog>(staged);
+                    } catch (...) {
+                        discard_transaction();
+                        throw;
+                    }
+                } else {
+                    transaction = std::make_unique<Catalog>(catalog);
+                }
+            } else {
+                if (!transaction)
+                    sql_error("no transaction is active");
+                if (*command == TransactionStatement::commit) {
+                    if (catalog.persistent()) {
+                        const auto publishing = std::exchange(staged, {});
+                        // A sync error can occur after publication. Retain the generation in that case.
+                        const auto committing = std::move(writer);
+                        transaction.reset();
+                        catalog.publish_generation(publishing);
+                    } else {
+                        catalog = std::move(*transaction);
+                        transaction.reset();
+                    }
+                } else {
+                    discard_transaction();
+                }
+            }
+            return changed(0);
+        }
+        const auto statements = Statements(active(), options);
+        return std::visit(
+            [&](auto&& item) -> QueryResult {
+                if constexpr (std::same_as<std::remove_cvref_t<decltype(item)>, TransactionStatement>)
+                    sql_error("unexpected transaction statement");
+                else
+                    return statements(std::move(item));
+            },
+            std::move(statement));
+    }
 
     std::mutex mutex;
-    detail::Catalog catalog;
+    Catalog catalog;
+    std::unique_ptr<FileLock> writer;
+    std::filesystem::path staged;
+    std::unique_ptr<Catalog> transaction;
 };
 
 Database::Database() : impl_(std::make_unique<Impl>()) {}
@@ -334,12 +458,36 @@ QueryResult Database::execute(std::string_view sql, const QueryOptions& options)
     auto statement = detail::parse_sql(sql);
     const std::scoped_lock lock(impl_->mutex);
     try {
-        auto result = std::visit(Statements(impl_->catalog, options), std::move(statement));
+        auto result = impl_->execute(std::move(statement), options);
         result.metrics.elapsed = std::chrono::steady_clock::now() - start;
         return result;
     } catch (const std::filesystem::filesystem_error& error) {
         throw Error(ErrorCode::database_io, error.what());
     }
+}
+
+QueryResult Database::execute_script(std::string_view sql, const QueryOptions& options) try {
+    if (options.threads == 0 || options.threads > 32)
+        throw Error(ErrorCode::resource_limit, "query threads must be between 1 and 32");
+    const auto start = std::chrono::steady_clock::now();
+    auto script = detail::parse_sql_script(sql);
+    const std::scoped_lock lock(impl_->mutex);
+    const auto already_active = impl_->transaction != nullptr;
+    QueryResult result;
+    try {
+        for (auto& statement : script)
+            result = impl_->execute(std::move(statement), options);
+        if (!already_active && impl_->transaction)
+            sql_error("a transaction opened by a script must end with COMMIT or ROLLBACK");
+    } catch (...) {
+        if (!already_active)
+            impl_->discard_transaction();
+        throw;
+    }
+    result.metrics.elapsed = std::chrono::steady_clock::now() - start;
+    return result;
+} catch (const std::filesystem::filesystem_error& error) {
+    throw Error(ErrorCode::database_io, error.what());
 }
 
 std::size_t Database::import_csv(std::string_view name, const std::filesystem::path& path,
@@ -355,7 +503,7 @@ std::size_t Database::import_csv(std::string_view name, const std::filesystem::p
         sql_error("append cannot be combined with replace or all-text import");
     const std::scoped_lock guard(impl_->mutex);
     try {
-        auto& catalog = impl_->catalog;
+        auto& catalog = impl_->active();
         const auto lock = catalog.lock_writer();
         const auto exists = catalog.contains(name);
         if (exists && !options.replace && !options.append)
@@ -389,13 +537,15 @@ std::size_t Database::import_csv(std::string_view name, const std::filesystem::p
 
 bool Database::migrate(std::string_view table) try {
     const std::scoped_lock guard(impl_->mutex);
-    return impl_->catalog.migrate(table);
+    return impl_->active().migrate(table);
 } catch (const std::filesystem::filesystem_error& error) {
     throw Error(ErrorCode::database_io, error.what());
 }
 
 void Database::verify() try {
     const std::scoped_lock guard(impl_->mutex);
+    if (impl_->transaction)
+        sql_error("finish the transaction before verifying the committed database");
     const auto writer = impl_->catalog.lock_writer();
     impl_->catalog.verify();
 } catch (const std::filesystem::filesystem_error& error) {
@@ -404,6 +554,8 @@ void Database::verify() try {
 
 void Database::backup(const std::filesystem::path& destination) try {
     const std::scoped_lock guard(impl_->mutex);
+    if (impl_->transaction)
+        sql_error("finish the transaction before backing up the committed database");
     impl_->catalog.backup(destination);
 } catch (const std::filesystem::filesystem_error& error) {
     throw Error(ErrorCode::database_io, error.what());

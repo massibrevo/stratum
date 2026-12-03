@@ -22,6 +22,7 @@ UPLOAD_LIMIT = 32 * 1024 * 1024
 RESULT_LIMIT = 16 * 1024 * 1024
 PREVIEW_ROWS = 1000
 READ_QUERY = re.compile(r"(select|with|explain|show|describe|desc)\b", re.IGNORECASE)
+BEGIN_QUERY = re.compile(r"begin\b", re.IGNORECASE)
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -50,10 +51,10 @@ def locate_binary(explicit):
     raise ValueError("Build Stratum first or pass --binary /path/to/stratum")
 
 
-def is_read_query(sql):
+def starts_with_query(sql, pattern):
     position = 0
     while position < len(sql):
-        if sql[position].isspace():
+        if sql[position].isspace() or sql[position] == "(":
             position += 1
         elif sql.startswith("--", position):
             newline = sql.find("\n", position + 2)
@@ -66,7 +67,7 @@ def is_read_query(sql):
                 return False
             position = end + 2
         else:
-            return bool(READ_QUERY.match(sql, position))
+            return bool(pattern.match(sql, position))
     return False
 
 
@@ -102,13 +103,18 @@ class Workspace:
 
     def query(self, sql, *, preview=True):
         args = ["sql", "--max-rows", str(PREVIEW_ROWS)] if preview else ["sql"]
+        if starts_with_query(sql, BEGIN_QUERY):
+            args.append("--script")
         args.extend(self.query_options)
-        return self.run(args, sql.encode("utf-8"), timeout=60 if is_read_query(sql) else None)
+        return self.run(args, sql.encode("utf-8"),
+                        timeout=60 if starts_with_query(sql, READ_QUERY) else None)
 
-    def import_csv(self, table, path, text=False):
+    def import_csv(self, table, path, text=False, schema=None):
         args = ["import", table, str(path)]
         if text:
             args.append("--text")
+        if schema:
+            args.extend(["--schema", schema])
         return self.run(args)
 
     def load_sample(self):
@@ -191,6 +197,10 @@ class Handler(BaseHTTPRequestHandler):
             parameters = parse_qs(url.query, max_num_fields=4)
             table = parameters.get("table", [""])[0]
             text = parameters.get("text", ["0"])[0] == "1"
+            schema = parameters.get("schema", [""])[0]
+            if len(schema) > 2048 or "\x00" in schema or (text and schema):
+                raise RequestError(HTTPStatus.BAD_REQUEST,
+                                   "Provide a column schema up to 2,048 characters or use text mode.")
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", table):
                 raise RequestError(HTTPStatus.BAD_REQUEST,
                                    "Use 1–63 lowercase letters, digits or underscores for the table name.")
@@ -198,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
             with tempfile.TemporaryDirectory(prefix="stratum-upload-") as directory:
                 path = Path(directory) / "upload.csv"
                 path.write_bytes(csv)
-                self.send_json(workspace.import_csv(table, path, text))
+                self.send_json(workspace.import_csv(table, path, text, schema))
         elif url.path == "/api/sample":
             self.read_body(64, "application/json")
             self.send_json(workspace.load_sample())

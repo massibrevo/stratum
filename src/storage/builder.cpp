@@ -16,6 +16,8 @@ Column::Storage empty_storage(DataType type) {
         return std::vector<Boolean>{};
     case DataType::string:
         return std::vector<std::string>{};
+    case DataType::vector:
+        return std::vector<DenseVector>{};
     }
     throw Error(ErrorCode::invalid_schema, "unknown column type");
 }
@@ -87,6 +89,15 @@ void TableBuilder::append(std::span<const Value> row) {
         std::visit(
             [&]<typename T>(std::vector<T>& values) {
                 if (const auto* typed = std::get_if<T>(&cell)) {
+                    if constexpr (std::same_as<T, DenseVector>) {
+                        if (typed->elements().empty() ||
+                            (definition.dimensions != 0 &&
+                             typed->elements().size() != definition.dimensions)) {
+                            throw Error(ErrorCode::constraint,
+                                        "wrong vector dimensions for column '" + definition.name +
+                                            "'");
+                        }
+                    }
                     values.push_back(*typed);
                     return;
                 }

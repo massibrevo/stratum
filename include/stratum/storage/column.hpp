@@ -15,8 +15,9 @@ namespace stratum {
 class Column {
   public:
     /** The concrete vectors a column can own. */
-    using Storage = std::variant<std::vector<std::int64_t>, std::vector<double>,
-                                 std::vector<Boolean>, std::vector<std::string>>;
+    using Storage =
+        std::variant<std::vector<std::int64_t>, std::vector<double>, std::vector<Boolean>,
+                     std::vector<std::string>, std::vector<DenseVector>>;
 
     /** Creates a column that owns the supplied vector. */
     explicit Column(Storage values);

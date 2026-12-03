@@ -21,6 +21,16 @@ Table::Table(Schema schema, std::vector<Column> columns)
             throw Error(ErrorCode::invalid_table,
                         "row count mismatch for column '" + definitions[index].name + "'");
         }
+        if (definitions[index].dimensions != 0) {
+            const auto vectors = columns_[index].values<DenseVector>();
+            for (std::size_t row = 0; row < vectors.size(); ++row) {
+                if (!columns_[index].null_at(row) &&
+                    vectors[row].elements().size() != definitions[index].dimensions) {
+                    throw Error(ErrorCode::constraint, "wrong vector dimensions for column '" +
+                                                           definitions[index].name + "'");
+                }
+            }
+        }
         if (!definitions[index].nullable && !columns_[index].validity().empty()) {
             throw Error(ErrorCode::constraint,
                         "column '" + definitions[index].name + "' does not allow NULL");

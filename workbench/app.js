@@ -25,7 +25,7 @@ const examples = {
 };
 
 const keywords = new Set(
-  "select with from where as group by having order limit offset asc desc nulls first last and or not in between like is cast distinct all join inner left outer on null true false count sum avg min max coalesce abs upper lower length case when then else end create table if exists insert into values update set delete drop show tables describe explain int64 integer double bool boolean text string".split(" ")
+  "select with from where as union intersect except group by having qualify order limit offset approximate using index indexes refresh ivf probes asc desc nulls first last over partition rows range groups unbounded preceding following current row row_number rank dense_rank first_value last_value filter and or not in between like is cast distinct all join inner left right full cross outer on null true false count sum avg min max coalesce abs upper lower length case when then else end create table if exists insert into values update set delete drop show tables describe explain begin transaction commit rollback int64 integer double bool boolean text string vector array_value array_distance array_cosine_distance array_cosine_similarity array_inner_product array_negative_inner_product vector_dims vector_normalize".split(" ")
 );
 const sqlTokens = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)|\b[A-Za-z_][A-Za-z0-9_]*\b|\b\d+(?:\.\d+)?(?:e[+\-]?\d+)?\b/gi;
 
@@ -420,6 +420,7 @@ async function run(tab, explaining) {
 const numericType = (type) => type === "int64" || type === "double";
 function format(value, type) {
   if (value === null) return "NULL";
+  if (Array.isArray(value)) return JSON.stringify(value);
   if (type === "int64" && /^-?\d+$/.test(value)) return integerFormat.format(BigInt(value));
   if (typeof value === "number") {
     const magnitude = Math.abs(value);
@@ -583,6 +584,18 @@ function paintResults() {
     `${result.truncated ? "First " : ""}${count} ${result.rows.length === 1 ? "row" : "rows"}`;
   $("elapsed").textContent = `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(result.metrics.elapsedMs)} ms`;
   $("scanned").textContent = `${integerFormat.format(result.metrics.rowsScanned)} scanned`;
+  const indexWork = $("index-work");
+  const lists = result.metrics.vectorListsProbed ?? 0;
+  indexWork.hidden = lists === 0;
+  if (lists) {
+    const tailRows = result.metrics.vectorTailRowsScanned ?? 0;
+    const candidates = integerFormat.format(result.metrics.vectorCandidates) + " IVF candidates";
+    indexWork.textContent = tailRows
+      ? candidates + " · " + integerFormat.format(tailRows) +
+        (tailRows === 1 ? " appended row scanned" : " appended rows scanned")
+      : candidates;
+    indexWork.title = integerFormat.format(lists) + " lists requested";
+  }
   const bytes = result.metrics.storageBytesRead;
   const storage = $("storage-read");
   storage.hidden = !bytes;
@@ -608,7 +621,7 @@ function paintResults() {
 function exportCsv() {
   const result = activeTab()?.result;
   if (!result?.columns.length) return;
-  const csv = (value) => value === null ? "" : `"${String(value).replaceAll('"', '""')}"`;
+  const csv = (value) => value === null ? "" : `"${(Array.isArray(value) ? JSON.stringify(value) : String(value)).replaceAll('"', '""')}"`;
   const content = [
     result.columns.map((column) => csv(column.name)).join(","),
     ...result.rows.map((row) => row.map(csv).join(",")),
@@ -695,6 +708,8 @@ async function importFile(event) {
   submit.textContent = "Importing…";
   try {
     const parameters = new URLSearchParams({ table: name, text: $("import-text").checked ? "1" : "0" });
+    const schema = $("import-schema").value.trim();
+    if (schema) parameters.set("schema", schema);
     const data = await request(`/api/import?${parameters}`, {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },

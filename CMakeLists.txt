@@ -53,10 +53,13 @@ add_library(stratum_engine STATIC
     src/db/catalog.cpp
     src/io/csv.cpp
     src/io/numeric.cpp
+    src/io/vector_text.cpp
     src/sql/expression.cpp
     src/sql/parser.cpp
     src/sql/select.cpp
     src/sql/spill.cpp
+    src/sql/vector_ops.cpp
+    src/sql/window.cpp
     src/storage/builder.cpp
     src/storage/column.cpp
     src/storage/files.cpp
@@ -64,6 +67,8 @@ add_library(stratum_engine STATIC
     src/storage/schema.cpp
     src/storage/snapshot.cpp
     src/storage/table.cpp
+    src/storage/vector.cpp
+    src/storage/vector_index.cpp
 )
 add_library(stratum::engine ALIAS stratum_engine)
 target_link_libraries(stratum_engine PRIVATE Threads::Threads)

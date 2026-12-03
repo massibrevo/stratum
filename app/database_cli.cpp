@@ -23,6 +23,7 @@ struct Arguments {
     bool directory_set = false;
     bool json = false;
     bool csv = false;
+    bool script = false;
     bool temp_set = false;
     bool threads_set = false;
     QueryOptions query;
@@ -48,6 +49,8 @@ Arguments parse(std::span<char*> args, bool is_import) {
             result.json = true;
         } else if (!is_import && arg == "--csv" && !result.csv && !result.json) {
             result.csv = true;
+        } else if (!is_import && arg == "--script" && !result.script) {
+            result.script = true;
         } else if (is_import && arg == "--schema" && !result.import.schema) {
             result.import.schema = parse_schema(take_value(args, index));
         } else if (is_import && arg == "--replace" && !result.import.replace) {
@@ -166,6 +169,8 @@ void cell(std::ostream& output, const Value& value, bool json) {
                     json_string(output, data);
                 else
                     write_text(output, data);
+            } else if constexpr (std::same_as<T, DenseVector>) {
+                output << format_vector(data);
             } else if constexpr (std::same_as<T, std::int64_t>) {
                 if (json)
                     output << '"';
@@ -217,8 +222,12 @@ void json_result(const QueryResult& result) {
               << ",\"storageBytesRead\":" << result.metrics.storage_bytes_read
               << ",\"blocksSkipped\":" << result.metrics.blocks_skipped
               << ",\"spillBytesWritten\":" << result.metrics.spill_bytes_written
-              << ",\"scanWorkers\":" << result.metrics.scan_workers << ",\"elapsedMs\":" << elapsed
-              << "}}\n";
+              << ",\"scanWorkers\":" << result.metrics.scan_workers
+              << ",\"vectorCandidates\":" << result.metrics.vector_candidates
+              << ",\"vectorListsProbed\":" << result.metrics.vector_lists_probed
+              << ",\"vectorIndexBytesRead\":" << result.metrics.vector_index_bytes
+              << ",\"vectorTailRowsScanned\":" << result.metrics.vector_tail_rows_scanned
+              << ",\"elapsedMs\":" << elapsed << "}}\n";
 }
 
 void text_result(const QueryResult& result) {
@@ -272,6 +281,8 @@ void csv_result(const QueryResult& result) {
             const auto& value = row[index];
             if (const auto* text = std::get_if<std::string>(&value))
                 csv_text(*text);
+            else if (const auto* vector = std::get_if<DenseVector>(&value))
+                csv_text(format_vector(*vector));
             else if (!is_null(value))
                 cell(std::cout, value, false);
         }
@@ -334,7 +345,9 @@ void run_database(std::string_view command, std::span<char*> args) {
             std::cout << '\n';
         }
     } else {
-        const auto result = database.execute(options.statement.value_or(statement), options.query);
+        const auto input = options.statement.value_or(statement);
+        const auto result = options.script ? database.execute_script(input, options.query)
+                                           : database.execute(input, options.query);
         if (options.json)
             json_result(result);
         else if (options.csv)

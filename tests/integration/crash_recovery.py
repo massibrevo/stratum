@@ -76,6 +76,47 @@ def main():
         run("backup", "backup")
         assert len(list((backup / ".stratum-segments").glob("*.blk"))) == 2, "backup included orphaned blocks"
         subprocess.run([cli, "verify", "--db", backup], check=True, timeout=5)
+
+        run("sql", "CREATE TABLE ledger (id INT64)")
+        run("sql", "CREATE TABLE long_scan (id INT64)")
+        source = root / "long.csv"
+        source.write_text("id\n" + "1\n" * 3000)
+        run("import", "long_scan", source, "--append")
+        script = ("BEGIN; INSERT INTO events VALUES (9); INSERT INTO ledger VALUES (9); "
+                  "SELECT COUNT(*) FROM long_scan a CROSS JOIN long_scan b CROSS JOIN long_scan c; "
+                  "COMMIT;")
+        writer = subprocess.Popen([cli, "sql", "--script", "--db", database, script],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                generations = list(database.glob(".stratum-generation-*"))
+                if generations and all(
+                    (generations[0] / name).is_file()
+                    and (generations[0] / name).stat().st_ino != (database / name).stat().st_ino
+                    for name in ("events.stbl", "ledger.stbl")
+                ):
+                    break
+                assert time.monotonic() < deadline, "transaction never staged both table changes"
+                assert writer.poll() is None, writer.communicate()
+                time.sleep(0.02)
+            assert count() == "2"
+            assert json.loads(run("sql", "--json", "SELECT COUNT(*) FROM ledger").stdout)["rows"] == [["0"]]
+            writer.kill()
+            writer.wait(timeout=5)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+            writer.communicate(timeout=5)
+        assert count() == "2", "an interrupted transaction changed the committed events"
+        failed = run("sql", "--script", "BEGIN; INSERT INTO ledger VALUES (8); SELECT 1/0; COMMIT;",
+                     check=False)
+        assert failed.returncode == 1, failed
+        assert json.loads(run("sql", "--json", "SELECT COUNT(*) FROM ledger").stdout)["rows"] == [["0"]]
+        run("sql", "--script", "BEGIN; INSERT INTO events VALUES (6); INSERT INTO ledger VALUES (6); COMMIT;")
+        assert count() == "3"
+        assert json.loads(run("sql", "--json", "SELECT id FROM ledger").stdout)["rows"] == [["6"]]
+        run("verify")
     return 0
 
 

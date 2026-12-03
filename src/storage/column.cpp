@@ -27,6 +27,13 @@ Column::Column(Storage values, std::vector<std::uint8_t> validity)
             validity_.clear();
         }
     }
+    if (const auto* vectors = std::get_if<std::vector<DenseVector>>(&data_)) {
+        for (std::size_t row = 0; row < vectors->size(); ++row) {
+            if (!null_at(row) && (*vectors)[row].elements().empty()) {
+                throw Error(ErrorCode::invalid_table, "a present vector cannot be empty");
+            }
+        }
+    }
 }
 
 Column& Column::operator=(Column other) noexcept {

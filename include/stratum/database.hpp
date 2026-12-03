@@ -28,6 +28,10 @@ struct QueryMetrics {
     std::size_t blocks_skipped = 0;        ///< Blocks excluded using persisted statistics.
     std::uint64_t spill_bytes_written = 0; ///< Bytes written to query scratch files.
     std::size_t scan_workers = 1;          ///< Maximum workers used in a parallel scan.
+    std::size_t vector_candidates = 0;     ///< Candidate row IDs selected by vector indexes.
+    std::size_t vector_lists_probed = 0;   ///< IVF lists requested by approximate scans.
+    std::uint64_t vector_index_bytes = 0;  ///< Logical index metadata and posting bytes read.
+    std::size_t vector_tail_rows_scanned = 0; ///< Appended rows visited alongside partial IVF probes.
 };
 
 /** An owned statement result. Mutations report the affected row count. */
@@ -66,7 +70,7 @@ class Database {
     Database();
     /** Opens or initializes a database directory. */
     explicit Database(const std::filesystem::path& directory);
-    /** Releases the database handle. Each successful mutation is already committed. */
+    /** Releases the database handle and rolls back an open transaction. */
     ~Database();
 
     Database(const Database&) = delete;
@@ -74,6 +78,8 @@ class Database {
 
     /** Parses, binds, and executes a single SQL statement. */
     [[nodiscard]] QueryResult execute(std::string_view sql, const QueryOptions& options = {});
+    /** Executes a semicolon-delimited script and returns its last statement result. */
+    [[nodiscard]] QueryResult execute_script(std::string_view sql, const QueryOptions& options = {});
     /** Imports CSV into a new or existing table with one successful commit. */
     [[nodiscard]] std::size_t import_csv(std::string_view table, const std::filesystem::path& path,
                                          const ImportOptions& options = {});

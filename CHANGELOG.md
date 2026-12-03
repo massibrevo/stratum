@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Added persistent IVF vector indexes for cosine and Euclidean search, explicit probe counts, and index status and work metrics.
+- Keep IVF queries current after SQL inserts and CSV appends, with `REFRESH INDEX` for incremental maintenance.
+- Added framed aggregate and value windows, windows over grouped results, and aggregate `FILTER (WHERE ...)`.
+- Added scalar subqueries, `EXISTS`, and subquery membership, including direct correlation to an outer row.
+- Added `BEGIN`, `COMMIT`, and `ROLLBACK` across persistent tables and vector indexes.
+- Added `QUALIFY` for filtering ranking windows and their output aliases.
+- Added native vector columns, exact nearest-neighbor search, and typed vector CSV imports in the CLI and workbench.
+- Added `UNION`, `INTERSECT`, and `EXCEPT` with `ALL` variants and compound ordering.
+- Added right, full outer, and cross joins.
+- Added `ROW_NUMBER`, `RANK`, and `DENSE_RANK` windows with partitioning and ordering.
 - Added durable per-table commits, process-lifetime writer locks, checksum verification, and verified backups.
 - Added immutable column blocks, CSV and SQL append, and migration from version 1 and 2 table files.
 - Added numeric block pruning, parallel filtered counts, query working-memory limits, and disk-backed sorts and equality joins.

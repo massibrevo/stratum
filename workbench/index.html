@@ -112,6 +112,7 @@
               <span class="metric-state"><i aria-hidden="true"></i> <span id="result-status"></span></span>
               <span id="elapsed" class="metric"></span>
               <span id="scanned" class="metric"></span>
+              <span id="index-work" class="metric" hidden></span>
               <span id="storage-read" class="metric" hidden></span>
               <span id="previous-run" class="metric previous-run" hidden>Previous run</span>
             </div>
@@ -142,6 +143,9 @@
       </div>
       <label class="form-field"><span>CSV file</span><input id="csv-file" type="file" accept=".csv,text/csv" required><small>Comma-separated, with a header. Up to 32 MiB.</small></label>
       <label class="form-field"><span>Table name</span><input id="table-name" type="text" placeholder="sales_2026" pattern="[a-z_][a-z0-9_]{0,62}" maxlength="63" required><small>Use lowercase letters, digits, or underscores.</small></label>
+      <label>Column schema (optional)
+        <input id="import-schema" type="text" maxlength="2048" placeholder="id:int64,embedding:vector(3)" spellcheck="false">
+      </label>
       <label class="checkbox"><input id="import-text" type="checkbox"> Import every column as text</label>
       <p class="form-error" id="import-error" role="alert" hidden></p>
       <div class="dialog-actions">

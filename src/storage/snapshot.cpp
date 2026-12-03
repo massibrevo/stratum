@@ -200,7 +200,7 @@ class Reader {
 };
 
 constexpr std::array types{DataType::int64, DataType::double_precision, DataType::boolean,
-                           DataType::string};
+                           DataType::string, DataType::vector};
 
 std::uint8_t type_id(DataType type) {
     for (std::size_t index = 0; index < types.size(); ++index) {
@@ -215,6 +215,11 @@ template <ColumnValue T> void write_values(Writer& writer, std::span<const T> da
     if constexpr (std::same_as<T, std::string>) {
         for (const auto& value : data) {
             writer.string(value, max_cell_bytes);
+        }
+    } else if constexpr (std::same_as<T, DenseVector>) {
+        for (const auto& vector : data) {
+            writer.integer(vector.elements().size());
+            write_values(writer, vector.elements());
         }
     } else if constexpr (std::endian::native == std::endian::little || std::same_as<T, Boolean>) {
         writer.bytes(std::as_bytes(data));
@@ -231,6 +236,18 @@ template <ColumnValue T> void read_values(Reader& reader, std::vector<T>& data, 
         data.reserve(rows);
         for (std::size_t row = 0; row < rows; ++row) {
             data.push_back(reader.string(max_cell_bytes));
+        }
+    } else if constexpr (std::same_as<T, DenseVector>) {
+        data.reserve(rows);
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto width = reader.count(max_vector_dimensions);
+            if (width == 0) {
+                data.emplace_back();
+                continue;
+            }
+            std::vector<double> elements;
+            read_values(reader, elements, width);
+            data.emplace_back(std::move(elements));
         }
     } else {
         data.resize(rows);
@@ -290,6 +307,15 @@ std::uint64_t payload_size(const Column& column) {
             size += text.size();
         }
     }
+    if (column.type() == DataType::vector) {
+        for (const auto& vector : column.values<DenseVector>()) {
+            const auto bytes = vector.elements().size_bytes();
+            if (bytes > maximum - size)
+                throw Error(ErrorCode::constraint,
+                            "vector payload exceeds the table format size limit");
+            size += bytes;
+        }
+    }
     return size;
 }
 
@@ -324,14 +350,20 @@ Header read_header(Reader& reader) {
         const auto kind = types[type];
         const auto item_width = slot_width(kind);
         bytes_per_row += item_width;
-        definitions.push_back({std::move(name), kind, (flags & 1) != 0});
+        std::size_t dimensions = 0;
+        if (kind == DataType::vector) {
+            if (!indexed)
+                malformed("vectors require indexed column payloads");
+            dimensions = reader.count(max_vector_dimensions);
+        }
+        definitions.push_back({std::move(name), kind, (flags & 1) != 0, dimensions});
         Block block{(flags & 2) != 0};
         if (indexed) {
             block.size = reader.integer();
             const auto bitmap_bytes =
                 (block.bitmap ? bitmap_size(rows) : 0) + (checksummed ? checksum_bytes : 0);
             if (block.size < bitmap_bytes || rows > (block.size - bitmap_bytes) / item_width ||
-                ((kind != DataType::string || rows == 0) &&
+                (((kind != DataType::string && kind != DataType::vector) || rows == 0) &&
                  block.size - bitmap_bytes != static_cast<std::uint64_t>(rows) * item_width)) {
                 malformed("invalid length for a column payload");
             }
@@ -385,7 +417,16 @@ Column read_column(Reader& reader, const Header& header, std::size_t index) {
         reader.verify_checksum();
     }
     try {
-        return Column(std::move(data), std::move(bitmap));
+        Column column(std::move(data), std::move(bitmap));
+        const auto dimensions = header.table.schema.columns()[index].dimensions;
+        if (dimensions != 0) {
+            const auto vectors = column.values<DenseVector>();
+            for (std::size_t row = 0; row < vectors.size(); ++row) {
+                if (!column.null_at(row) && vectors[row].elements().size() != dimensions)
+                    malformed("vector dimensions do not match the column");
+            }
+        }
+        return column;
     } catch (const Error& error) {
         malformed(error.what());
     }
@@ -410,6 +451,8 @@ void write_table(const std::filesystem::path& path, const Table& table, bool che
         writer.byte(type_id(columns[index].type));
         writer.byte(static_cast<std::uint8_t>((columns[index].nullable ? 1U : 0U) |
                                               (bitmap.empty() ? 0U : 2U)));
+        if (column.type() == DataType::vector)
+            writer.integer(columns[index].dimensions);
         const auto size = payload_size(column);
         if (checksummed && size > std::numeric_limits<std::uint64_t>::max() - checksum_bytes)
             throw Error(ErrorCode::constraint, "column payload is too large");
@@ -432,6 +475,9 @@ void write_table(const std::filesystem::path& path, const Table& table, bool che
             break;
         case DataType::string:
             write_values(writer, column.values<std::string>());
+            break;
+        case DataType::vector:
+            write_values(writer, column.values<DenseVector>());
             break;
         }
         if (checksummed)
@@ -462,12 +508,14 @@ bool TableSnapshot::checksummed() const { return impl_->header.checksummed; }
 std::uint64_t TableSnapshot::column_memory(std::size_t index) const {
     const auto& header = impl_->header;
     const auto payload = header.indexed ? header.blocks.at(index).size : impl_->reader.file_size();
-    const auto width = sizeof(std::string);
     const auto rows = header.table.rows;
-    const auto count = header.indexed
-                           ? static_cast<std::uint64_t>(header.table.schema.columns()[index].type ==
-                                                        DataType::string)
-                           : header.table.schema.size();
+    const auto type = header.table.schema.columns()[index].type;
+    const auto width = type == DataType::vector
+                           ? sizeof(DenseVector) + sizeof(std::vector<double>) + 2 * sizeof(void*)
+                           : sizeof(std::string);
+    const auto count = header.indexed ? static_cast<std::uint64_t>(type == DataType::string ||
+                                                                   type == DataType::vector)
+                                      : header.table.schema.size();
     constexpr auto max = std::numeric_limits<std::uint64_t>::max();
     return count == 0
                ? payload
