@@ -99,6 +99,10 @@ def main():
         combined = query(port, latest)
         assert combined["rows"] == [["3"]], combined
         assert combined["metrics"]["vectorTailRowsScanned"] == 1, combined
+        committed = query(port, "BEGIN; UPDATE sales SET notes='committed' WHERE id=2; "
+                                "CREATE TABLE commits (id INT64); INSERT INTO commits VALUES (2); "
+                                "COMMIT; SELECT notes FROM sales WHERE id=(SELECT MAX(id) FROM commits);")
+        assert committed["rows"] == [["committed"]], committed
 
         compose("exec", "-T", "workbench", "python3", "-c",
                 "import os; assert os.getuid() == 10001; assert os.statvfs('/').f_flag & os.ST_RDONLY")
@@ -109,6 +113,8 @@ def main():
         compose("up", "--detach", "--no-build", "--force-recreate", "workbench")
         wait_for_workbench(port)
         assert query(port, "SELECT COUNT(*) FROM sales")["rows"] == [["2"]]
+        assert query(port, "SELECT notes FROM sales WHERE id IN (SELECT id FROM commits)")["rows"] == [
+            ["committed"]]
         assert query(port, nearest)["rows"] == [["1", [1, 0, 0]]]
         assert query(port, indexed)["rows"] == [["1", [1, 0, 0]]]
         assert query(port, latest)["rows"] == [["3"]]

@@ -776,6 +776,93 @@ TEST(Database, RanksRowsAndVectorNeighborsWithinPartitions) {
         ErrorCode::resource_limit);
 }
 
+TEST(Database, EvaluatesScalarExistsAndMembershipSubqueries) {
+    Database database;
+    (void)database.execute("CREATE TABLE items (id INT64, label TEXT)");
+    (void)database.execute("INSERT INTO items VALUES (1,'one'),(2,'two'),(3,NULL)");
+    const auto combined = database.execute(
+        "WITH selected AS (SELECT id FROM items WHERE id<3) "
+        "SELECT id, (SELECT MAX(id) FROM selected), id IN (SELECT id FROM selected) FROM items "
+        "WHERE EXISTS (SELECT 1/0 FROM selected) ORDER BY id");
+    EXPECT_EQ(combined.rows, (Rows{{integer(1), integer(2), Boolean::true_value},
+                                   {integer(2), integer(2), Boolean::true_value},
+                                   {integer(3), integer(2), Boolean::false_value}}));
+    const auto nulls = database.execute(
+        "SELECT (SELECT id FROM items WHERE id<0), "
+        "'one' IN (SELECT label FROM items), 'missing' IN (SELECT label FROM items), "
+        "NULL IN (SELECT id FROM items WHERE id<0), 9 NOT IN (SELECT id FROM items), "
+        "EXISTS (SELECT id,label FROM items LIMIT 0)");
+    EXPECT_EQ(nulls.rows, (Rows{{Value{}, Boolean::true_value, Value{}, Boolean::false_value,
+                                Boolean::true_value, Boolean::false_value}}));
+    EXPECT_EQ(database.execute("SELECT id FROM items WHERE id=(SELECT id FROM items ORDER BY id "
+                               "DESC LIMIT 1)").rows, (Rows{{integer(3)}}));
+    expect_error([&] { (void)database.execute("SELECT (SELECT id FROM items)"); },
+                 ErrorCode::sql_semantic, "more than one row");
+    expect_error([&] { (void)database.execute("SELECT (SELECT id,label FROM items)"); },
+                 ErrorCode::sql_semantic, "one column");
+    expect_error([&] {
+        (void)database.execute("SELECT id FROM items WHERE id IN (SELECT id FROM items)",
+                               {.max_scan_rows = 5});
+    }, ErrorCode::resource_limit, "row scan limit");
+    EXPECT_EQ(database.execute("SELECT CASE WHEN 1=0 THEN (SELECT 1/0) ELSE 9 END").rows,
+              (Rows{{integer(9)}}));
+    const auto correlated = database.execute(
+        "SELECT a.id, (SELECT COUNT(*) FROM items b WHERE b.id<=a.id), "
+        "EXISTS (SELECT 1 FROM items b WHERE b.id=a.id AND b.label IS NULL), "
+        "a.id IN (SELECT b.id FROM items b WHERE b.id<=a.id) FROM items a ORDER BY a.id",
+        {.max_memory_bytes = 16384, .threads = 4});
+    EXPECT_EQ(correlated.rows, (Rows{{integer(1), integer(1), Boolean::false_value, Boolean::true_value},
+                                     {integer(2), integer(2), Boolean::false_value, Boolean::true_value},
+                                     {integer(3), integer(3), Boolean::true_value, Boolean::true_value}}));
+}
+
+TEST(Database, PublishesTransactionsAcrossTablesAndRefreshesExistingHandles) {
+    const TempDirectory temp;
+    const auto path = temp.path() / "data";
+    Database writer(path);
+    Database reader(path);
+    (void)writer.execute_script(
+        "CREATE TABLE a (id INT64); CREATE TABLE b (id INT64); "
+        "INSERT INTO a VALUES (1); INSERT INTO b VALUES (2)");
+    (void)writer.execute("BEGIN TRANSACTION");
+    (void)writer.execute("UPDATE a SET id=11");
+    (void)writer.execute("UPDATE b SET id=12");
+    const std::string read = "SELECT a.id,b.id FROM a CROSS JOIN b";
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    EXPECT_EQ(reader.execute(read).rows, (Rows{{integer(1), integer(2)}}));
+    expect_error([&] { (void)reader.execute("INSERT INTO a VALUES (9)"); },
+                 ErrorCode::database_busy);
+    (void)writer.execute("COMMIT");
+    EXPECT_EQ(reader.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    {
+        Database abandoned(path);
+        (void)abandoned.execute("BEGIN");
+        (void)abandoned.execute_script("DROP TABLE a; CREATE TABLE c (id INT64);");
+        EXPECT_EQ(abandoned.execute("SHOW TABLES").rows,
+                  (Rows{{text("b")}, {text("c")}}));
+    }
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(12)}}));
+    (void)reader.execute_script("BEGIN; DELETE FROM b; ROLLBACK;");
+    (void)reader.execute_script("BEGIN; UPDATE b SET id=22; COMMIT;");
+    EXPECT_EQ(writer.execute(read).rows, (Rows{{integer(11), integer(22)}}));
+    Database reopened(path);
+    reopened.verify();
+    reopened.backup(temp.path() / "backup");
+    EXPECT_EQ(Database(temp.path() / "backup").execute(read).rows,
+              (Rows{{integer(11), integer(22)}}));
+
+    Database memory;
+    EXPECT_EQ(memory.execute_script("CREATE TABLE t (label TEXT); BEGIN; INSERT INTO t "
+                                    "VALUES ('text;inside'); COMMIT; SELECT label FROM t;").rows,
+              (Rows{{text("text;inside")}}));
+    (void)memory.execute_script("BEGIN; DELETE FROM t; ROLLBACK;");
+    EXPECT_EQ(memory.execute("SELECT label FROM t").rows, (Rows{{text("text;inside")}}));
+    expect_error([&] { (void)memory.execute_script("BEGIN; DELETE FROM t;"); },
+                 ErrorCode::sql_semantic, "must end");
+    EXPECT_EQ(memory.execute("SELECT label FROM t").rows, (Rows{{text("text;inside")}}));
+    expect_error([&] { (void)memory.execute("COMMIT"); }, ErrorCode::sql_semantic, "no transaction");
+}
+
 TEST(Database, EvaluatesAggregateAndValueWindowsOverFrames) {
     Database database;
     (void)database.execute("CREATE TABLE scores (id INT64, kind TEXT, bucket INT64, score INT64)");

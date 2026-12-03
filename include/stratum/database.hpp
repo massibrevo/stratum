@@ -70,7 +70,7 @@ class Database {
     Database();
     /** Opens or initializes a database directory. */
     explicit Database(const std::filesystem::path& directory);
-    /** Releases the database handle. Each successful mutation is already committed. */
+    /** Releases the database handle and rolls back an open transaction. */
     ~Database();
 
     Database(const Database&) = delete;
@@ -78,6 +78,8 @@ class Database {
 
     /** Parses, binds, and executes a single SQL statement. */
     [[nodiscard]] QueryResult execute(std::string_view sql, const QueryOptions& options = {});
+    /** Executes a semicolon-delimited script and returns its last statement result. */
+    [[nodiscard]] QueryResult execute_script(std::string_view sql, const QueryOptions& options = {});
     /** Imports CSV into a new or existing table with one successful commit. */
     [[nodiscard]] std::size_t import_csv(std::string_view table, const std::filesystem::path& path,
                                          const ImportOptions& options = {});

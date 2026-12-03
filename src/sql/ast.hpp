@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -11,6 +12,9 @@
 #include "stratum/storage/schema.hpp"
 
 namespace stratum::detail {
+
+struct ExpressionSubquery;
+struct Row;
 
 enum class ExprKind {
     literal,
@@ -25,6 +29,8 @@ enum class ExprKind {
     window,
     window_slot,
     projection_slot,
+    subquery,
+    outer_column,
 };
 
 enum class Operation {
@@ -110,6 +116,8 @@ struct Expr {
     std::size_t window_arguments = 0;
     std::vector<SortDirection> window_order;
     WindowFrame window_frame;
+    std::shared_ptr<ExpressionSubquery> subquery;
+    std::shared_ptr<std::function<Value()>> outer_value;
 };
 
 struct Projection {
@@ -178,6 +186,15 @@ struct Select {
     bool explain = false;
 };
 
+enum class SubqueryKind { scalar, exists, membership };
+
+struct ExpressionSubquery {
+    SubqueryKind kind;
+    std::optional<Select> query;
+    std::optional<DataType> value_type;
+    std::function<Value(const Value*, const Row&)> evaluate;
+};
+
 struct Create {
     std::string table;
     std::vector<ColumnDefinition> columns;
@@ -237,10 +254,14 @@ struct Describe {
     std::string table;
 };
 
+enum class TransactionStatement { begin, commit, rollback };
+
 using Statement = std::variant<Select, Create, Drop, CreateVectorIndex, DropIndex, RefreshIndex,
-                               Insert, Update, Delete, ShowTables, ShowIndexes, Describe>;
+                               Insert, Update, Delete, ShowTables, ShowIndexes, Describe,
+                               TransactionStatement>;
 inline constexpr std::size_t max_sql_bytes = 1024 * 1024;
 
 [[nodiscard]] Statement parse_sql(std::string_view sql);
+[[nodiscard]] std::vector<Statement> parse_sql_script(std::string_view sql);
 
 } // namespace stratum::detail

@@ -15,6 +15,8 @@ namespace {
 
 constexpr std::string_view marker_name = "stratum.meta";
 constexpr std::string_view marker_contents = "STRATUM DATABASE 1\n";
+constexpr std::string_view generation_marker = "STRATUM DATABASE 2\n";
+constexpr std::string_view generation_prefix = ".stratum-generation-";
 constexpr std::string_view legacy_lock = ".stratum-write";
 constexpr std::string_view lock_name = ".stratum.lock";
 constexpr std::string_view pending_name = ".stratum.pending";
@@ -30,10 +32,11 @@ void check_name(std::string_view name) {
     }
 }
 
-void write_marker(const std::filesystem::path& directory) {
+void write_marker(const std::filesystem::path& directory,
+                  std::string_view contents = marker_contents) {
     const auto temporary = directory / pending_name;
     std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-    file << marker_contents;
+    file << contents;
     file.close();
     if (!file) {
         throw Error(ErrorCode::database_io, "could not initialize the database directory");
@@ -96,16 +99,18 @@ bool valid_table_name(std::string_view name) noexcept {
     });
 }
 
-FileLock Catalog::lock_writer() const {
+std::unique_ptr<FileLock> Catalog::lock_writer() const {
     if (!persistent())
-        return FileLock(std::filesystem::path{});
-    if (std::filesystem::exists(directory_ / legacy_lock))
+        return {};
+    if (std::filesystem::exists(root_ / legacy_lock))
         throw Error(ErrorCode::database_busy, "database is busy. A legacy writer lock is present");
-    return FileLock(directory_ / lock_name);
+    auto lock = std::make_unique<FileLock>(root_ / lock_name);
+    refresh();
+    return lock;
 }
 
 Catalog::Catalog(const std::filesystem::path& directory)
-    : directory_(std::filesystem::absolute(directory)) {
+    : root_(std::filesystem::absolute(directory)), directory_(root_) {
     if (directory.empty()) {
         throw Error(ErrorCode::database_io, "database directory cannot be empty");
     }
@@ -113,7 +118,7 @@ Catalog::Catalog(const std::filesystem::path& directory)
         sync_directory(directory_.parent_path());
     const auto marker = directory_ / marker_name;
     if (!std::filesystem::exists(marker)) {
-        const auto lock = lock_writer();
+        const FileLock lock(root_ / lock_name);
         if (!std::filesystem::exists(marker)) {
             for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
                 if (entry.path().filename() != lock_name &&
@@ -126,16 +131,82 @@ Catalog::Catalog(const std::filesystem::path& directory)
             write_marker(directory_);
         }
     }
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(marker))) {
+    refresh();
+}
+
+void Catalog::refresh() const {
+    if (!persistent())
+        return;
+    const auto marker = root_ / marker_name;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(marker)))
         throw Error(ErrorCode::database_format, "database marker must be an ordinary file");
-    }
     std::ifstream input(marker, std::ios::binary);
-    std::array<char, marker_contents.size()> contents{};
-    if (!input.read(contents.data(), static_cast<std::streamsize>(contents.size())) ||
-        std::string_view(contents.data(), contents.size()) != marker_contents ||
-        input.peek() != std::char_traits<char>::eof()) {
-        throw Error(ErrorCode::database_format, "unrecognized Stratum database version");
+    std::array<char, 128> contents{};
+    input.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+    const std::string_view text(contents.data(), static_cast<std::size_t>(input.gcount()));
+    if (text == marker_contents) {
+        directory_ = root_;
+        return;
     }
+    if (!input.eof() || text.size() <= generation_marker.size() ||
+        !text.starts_with(generation_marker) || !text.ends_with('\n'))
+        throw Error(ErrorCode::database_format, "unrecognized Stratum database version");
+    const auto name = text.substr(generation_marker.size(), text.size() - generation_marker.size() - 1);
+    if (!name.starts_with(generation_prefix) || name.size() == generation_prefix.size() ||
+        !std::ranges::all_of(name.substr(generation_prefix.size()),
+                             [](char digit) { return digit >= '0' && digit <= '9'; }))
+        throw Error(ErrorCode::database_format, "invalid database generation");
+    const auto generation = root_ / name;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(generation)))
+        throw Error(ErrorCode::database_format, "committed database generation is missing");
+    directory_ = generation;
+}
+
+std::filesystem::path Catalog::stage_generation() const {
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto staged = root_ / (std::string(generation_prefix) +
+                                 std::to_string(static_cast<std::uint64_t>(ticks)));
+    if (!std::filesystem::create_directory(staged))
+        throw Error(ErrorCode::database_io, "transaction staging directory already exists");
+    try {
+        const auto link_file = [](const auto& source, const auto& target) {
+            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(source)))
+                throw Error(ErrorCode::database_format, "transaction source must be an ordinary file");
+            std::filesystem::create_hard_link(source, target);
+        };
+        link_file(directory_ / marker_name, staged / marker_name);
+        for (const auto& name : names()) {
+            const auto source = table_path(name);
+            link_file(source, staged / source.filename());
+            const auto scan = open_scan(name);
+            if (const auto* segmented = scan->segmented()) {
+                std::filesystem::create_directory(staged / segment_directory);
+                for (const auto& segment : segmented->manifest().blocks) {
+                    const auto target = segment_path(staged, segment);
+                    if (!std::filesystem::exists(target))
+                        link_file(segment_path(directory_, segment), target);
+                }
+            }
+        }
+        for (const auto& name : index_names()) {
+            const auto source = index_path(name);
+            link_file(source, staged / source.filename());
+        }
+        if (std::filesystem::exists(staged / segment_directory))
+            sync_directory(staged / segment_directory);
+        sync_directory(staged);
+        sync_directory(root_);
+        return staged;
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove_all(staged, error);
+        throw;
+    }
+}
+
+void Catalog::publish_generation(const std::filesystem::path& staged) const {
+    const auto contents = std::string(generation_marker) + staged.filename().string() + '\n';
+    write_marker(root_, contents);
 }
 
 std::filesystem::path Catalog::table_path(std::string_view name) const {
@@ -481,7 +552,7 @@ void Catalog::backup(const std::filesystem::path& destination) const {
                     "backup requires a persistent database and a destination");
     const auto lock = lock_writer();
     const auto target = std::filesystem::weakly_canonical(std::filesystem::absolute(destination));
-    const auto relative = target.lexically_relative(std::filesystem::canonical(directory_));
+    const auto relative = target.lexically_relative(std::filesystem::canonical(root_));
     if ((!relative.empty() && *relative.begin() != "..") ||
         std::filesystem::exists(std::filesystem::symlink_status(destination)))
         throw Error(ErrorCode::database_io,

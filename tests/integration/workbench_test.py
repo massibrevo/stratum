@@ -86,6 +86,17 @@ def main():
             assert nearest["rows"] == [["1", [1, 0, 0], 0]], nearest
             assert nearest["columns"][1]["type"] == "vector", nearest
             assert query(parts, "SELECT id FROM documents EXCEPT SELECT 2")["rows"] == [["1"]]
+            committed = query(parts, "-- change two tables together\nBEGIN; "
+                                      "UPDATE notes SET label='committed' WHERE id=1; "
+                                      "INSERT INTO documents VALUES (3,[0,0,1]); COMMIT; "
+                                      "SELECT label FROM notes WHERE id=(SELECT MIN(id) FROM notes);")
+            assert committed["rows"] == [["committed"]], committed
+            assert query(parts, "SELECT COUNT(*) FROM documents")["rows"] == [["3"]]
+            status, payload = call(parts, "POST", "/api/query",
+                                   json.dumps({"sql": "BEGIN; DELETE FROM notes;"}).encode(),
+                                   "application/json")
+            assert status == 400 and "must end" in json.loads(payload)["error"], payload
+            assert query(parts, "SELECT COUNT(*) FROM notes")["rows"] == [["2"]]
         finally:
             process.terminate()
             process.communicate(timeout=10)

@@ -20,7 +20,9 @@ A database directory contains `stratum.meta` and a `TABLE.stbl` file for each ta
 
 One writer holds an OS file lock across a mutation. It writes and synchronizes new blocks, synchronizes their directory, synchronizes the staged manifest, then publishes it by atomic replacement and synchronizes the database directory. Existing readers can continue using the manifest they opened. Old blocks remain addressable until the database is copied into a fresh verified directory.
 
-The synchronization protocol assumes a local filesystem with correct locking, atomic rename, and durable synchronization. It commits one table per statement. A reader touching multiple tables can observe different commits across those tables. Use the backup command for a consistent, verified directory copy. [Backup and migration guide](../storage-recovery.md)
+An explicit transaction takes the root writer lock and creates a private generation. It hard-links committed manifests, their live blocks, and index files into that directory. Mutations publish replacement files inside the private generation, leaving the linked files immutable. COMMIT atomically replaces the root marker with the new generation's name and synchronizes the directory. Readers pin the generation found at statement start. The cost of starting a transaction grows with the number of tables, indexes, and live blocks.
+
+The synchronization protocol assumes a local filesystem with correct locking, hard links, atomic rename, and durable synchronization. Independent single-table statements can still commit while a reader uses an active generation. A reader may see different standalone commits if it opens several tables. Use the backup command for a consistent, verified directory copy. [Backup and migration guide](../storage-recovery.md)
 
 ## Workbench
 

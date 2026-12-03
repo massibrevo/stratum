@@ -760,10 +760,24 @@ void bind_expression(Expr& expr, std::span<const Field> fields, std::vector<Aggr
         expr.kind = ExprKind::column_slot;
         return;
     case ExprKind::projection_slot:
+    case ExprKind::outer_column:
         return;
     case ExprKind::window:
         bind_window(expr, fields, aggregates, windows);
         return;
+    case ExprKind::subquery: {
+        if (!expr.subquery->evaluate)
+            semantic(expr, "expression subqueries are available in SELECT queries");
+        expr.type = expr.subquery->kind == SubqueryKind::scalar ? expr.subquery->value_type
+                                                               : boolean;
+        if (expr.subquery->kind == SubqueryKind::membership) {
+            bind_expression(expr.args.front(), fields, aggregates, windows);
+            Expr returned;
+            returned.type = expr.subquery->value_type;
+            require_comparable(expr.args.front(), returned);
+        }
+        return;
+    }
     case ExprKind::star:
         semantic(expr, "wildcard is only valid in a SELECT list or COUNT(*)");
     case ExprKind::unary:
@@ -884,6 +898,14 @@ Value evaluate(const Expr& expr, const Row& row) {
         return row.aggregates[expr.slot];
     case ExprKind::window_slot:
         return row.windows[expr.slot];
+    case ExprKind::subquery:
+        if (expr.subquery->kind == SubqueryKind::membership) {
+            const auto searched = evaluate(expr.args.front(), row);
+            return expr.subquery->evaluate(&searched, row);
+        }
+        return expr.subquery->evaluate(nullptr, row);
+    case ExprKind::outer_column:
+        return (*expr.outer_value)();
     case ExprKind::projection_slot:
         return row.projected[expr.slot];
     case ExprKind::unary:

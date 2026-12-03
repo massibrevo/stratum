@@ -196,6 +196,20 @@ class Parser {
         return result;
     }
 
+    std::vector<Statement> script() {
+        std::vector<Statement> result;
+        while (current().kind != TokenKind::end) {
+            if (match(";"))
+                continue;
+            result.push_back(statement());
+            if (current().kind != TokenKind::end)
+                expect(";");
+        }
+        if (result.empty())
+            fail("expected a statement");
+        return result;
+    }
+
   private:
     const Token& current() const { return tokens_[position_]; }
     bool at(std::string_view text) const {
@@ -234,6 +248,18 @@ class Parser {
     Statement statement() {
         if (at("select") || at("with") || at("("))
             return query();
+        if (match("begin")) {
+            match("transaction");
+            return TransactionStatement::begin;
+        }
+        if (match("commit") || match("end")) {
+            match("transaction");
+            return TransactionStatement::commit;
+        }
+        if (match("rollback")) {
+            match("transaction");
+            return TransactionStatement::rollback;
+        }
         if (match("explain")) {
             auto explained = query();
             explained.explain = true;
@@ -628,6 +654,18 @@ class Parser {
         return values;
     }
 
+    Expr subquery(SubqueryKind kind, std::size_t offset, std::vector<Expr> args = {}) {
+        if (++subquery_depth_ > max_query_depth)
+            fail("expression subqueries are too deeply nested");
+        auto nested = query();
+        --subquery_depth_;
+        expect(")");
+        auto result = make_expr(ExprKind::subquery, offset, {}, std::move(args));
+        result.subquery = std::make_shared<ExpressionSubquery>(
+            ExpressionSubquery{kind, std::move(nested), {}, {}});
+        return result;
+    }
+
     Expr expression(int lowest = 1, std::size_t depth = 0) {
         if (depth >= max_depth) {
             fail("expression is too deeply nested");
@@ -661,6 +699,12 @@ class Parser {
             }
             if (op.text == "in") {
                 expect("(");
+                if (at("select") || at("with")) {
+                    lhs = subquery(SubqueryKind::membership, op.offset, std::move(args));
+                    if (negate_comparison)
+                        lhs = make_expr(ExprKind::unary, op.offset, "not", {std::move(lhs)});
+                    continue;
+                }
                 auto list = expressions(depth + 1);
                 expect(")");
                 for (auto& value : list)
@@ -769,6 +813,8 @@ class Parser {
     Expr prefix(std::size_t depth) {
         auto token = take();
         if (token.kind == TokenKind::symbol && token.text == "(") {
+            if (at("select") || at("with"))
+                return subquery(SubqueryKind::scalar, token.offset);
             auto expr = expression(1, depth);
             expect(")");
             return expr;
@@ -825,6 +871,8 @@ class Parser {
         if (token.kind != TokenKind::word && token.kind != TokenKind::identifier) {
             syntax(token.offset, "expected an expression");
         }
+        if (token.kind == TokenKind::word && token.text == "exists" && match("("))
+            return subquery(SubqueryKind::exists, token.offset);
         if (token.kind == TokenKind::word && match("(")) {
             std::vector<Expr> args;
             if (token.text == "cast") {
@@ -867,10 +915,12 @@ class Parser {
 
     std::vector<Token> tokens_;
     std::size_t position_ = 0;
+    std::size_t subquery_depth_ = 0;
 };
 
 } // namespace
 
 Statement parse_sql(std::string_view sql) { return Parser(sql).parse(); }
+std::vector<Statement> parse_sql_script(std::string_view sql) { return Parser(sql).script(); }
 
 } // namespace stratum::detail

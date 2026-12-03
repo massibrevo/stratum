@@ -1,6 +1,6 @@
 # SQL reference
 
-Stratum accepts one statement at a time, with an optional trailing semicolon. SQL keywords and unquoted identifiers use ASCII case folding. Use double quotes for exact column names and single quotes for strings. Double the matching quote to embed it. Both `--` line comments and non-nested `/* ... */` comments are accepted. Persistent table names use lowercase ASCII letters, digits, or underscores, must start with a letter or underscore, and may be up to 63 bytes.
+The single-statement API accepts an optional trailing semicolon. Script mode accepts semicolon-delimited statements. SQL keywords and unquoted identifiers use ASCII case folding. Use double quotes for exact column names and single quotes for strings. Double the matching quote to embed it. Both `--` line comments and non-nested `/* ... */` comments are accepted. Persistent table names use lowercase ASCII letters, digits, or underscores, must start with a letter or underscore, and may be up to 63 bytes.
 
 ## SELECT
 
@@ -51,6 +51,21 @@ CTEs are local to the statement. A definition can refer to an earlier CTE in the
 The default form eliminates duplicates. `ALL` preserves multiplicity. For intersections, each row appears the smaller of the two counts. For differences, the right count is subtracted from the left count with a minimum of zero. NULL values compare equal for these purposes.
 
 `INTERSECT` binds before `UNION` and `EXCEPT`. Operators of equal precedence associate left to right. Parentheses override precedence and let an operand use its own `ORDER BY`, `LIMIT`, and `OFFSET`. A suffix after the final operand applies to the combined result. Operands and set keys are subject to the statement's SELECT memory budget.
+
+### Expression subqueries
+
+```sql
+SELECT customer.id
+FROM customers AS customer
+WHERE EXISTS (
+    SELECT 1 FROM orders AS orders WHERE orders.customer_id = customer.id
+);
+
+SELECT id FROM orders WHERE total > (SELECT AVG(total) FROM orders);
+SELECT id FROM customers WHERE id IN (SELECT customer_id FROM orders);
+```
+
+Use a scalar subquery wherever a SELECT expression is accepted. An empty scalar subquery returns NULL. Multiple rows produce an error, matching DuckDB's default. Scalar and membership subqueries must return one column. `EXISTS` tests whether any row exists, and `IN` and `NOT IN` follow SQL NULL rules. Uncorrelated subqueries run once when first needed. A correlated subquery can reference the immediate outer row and runs for each row that evaluates it. Use direct table sources inside a correlated subquery, and put outer grouping in a derived table before correlating. [DuckDB subquery reference](https://duckdb.org/docs/2.0/sql/expressions/subqueries) · [SQLite expression reference](https://www.sqlite.org/lang_expr.html)
 
 ### Window functions
 
@@ -110,4 +125,15 @@ Columns are nullable unless marked `NOT NULL`. Omitted INSERT columns receive NU
 
 Use `--max-memory-bytes N` to bound major SELECT buffers and `--max-temp-bytes N` to cap live scratch space. A temporary limit of zero disables disk-backed execution. `--temp-dir PATH` selects the filesystem for scratch. `ORDER BY` and equality hash joins can use disk under a memory limit. Use `--threads N` to opt into parallel single-table filtered `COUNT(*)` on block tables. The JSON metrics include `blocksSkipped`, `spillBytesWritten`, and `scanWorkers`.
 
-Recursive CTEs, scalar and correlated subqueries, numeric RANGE offsets, named windows, date types, secondary indexes, ALTER TABLE, and multi-statement transactions are future work. For execution limits and persistence semantics, see [database internals](internals/database.md).
+Recursive CTEs, numeric RANGE offsets, named windows, date types, secondary indexes, and ALTER TABLE are future work. For execution limits and persistence semantics, see [database internals](internals/database.md).
+
+## Transactions and scripts
+
+```sql
+BEGIN;
+UPDATE accounts SET credit = credit - 50 WHERE id = 1;
+INSERT INTO transfers VALUES (1, 50);
+COMMIT;
+```
+
+One database handle can run statements between `BEGIN` and either `COMMIT` or `ROLLBACK`. Readers using other handles see the last committed generation. A handle sees its own uncommitted changes. Closing the handle rolls back an open transaction. The CLI runs a script with `stratum sql --script --db PATH < changes.sql`. In the Workbench, run the entire script in one request beginning with `BEGIN`. Script mode returns the last statement's result. A transaction opened by a script must end in that script. A failed or incomplete script rolls back any transaction it opened that is still active.

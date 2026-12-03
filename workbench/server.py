@@ -22,6 +22,7 @@ UPLOAD_LIMIT = 32 * 1024 * 1024
 RESULT_LIMIT = 16 * 1024 * 1024
 PREVIEW_ROWS = 1000
 READ_QUERY = re.compile(r"(select|with|explain|show|describe|desc)\b", re.IGNORECASE)
+BEGIN_QUERY = re.compile(r"begin\b", re.IGNORECASE)
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -50,7 +51,7 @@ def locate_binary(explicit):
     raise ValueError("Build Stratum first or pass --binary /path/to/stratum")
 
 
-def is_read_query(sql):
+def starts_with_query(sql, pattern):
     position = 0
     while position < len(sql):
         if sql[position].isspace() or sql[position] == "(":
@@ -66,7 +67,7 @@ def is_read_query(sql):
                 return False
             position = end + 2
         else:
-            return bool(READ_QUERY.match(sql, position))
+            return bool(pattern.match(sql, position))
     return False
 
 
@@ -102,8 +103,11 @@ class Workspace:
 
     def query(self, sql, *, preview=True):
         args = ["sql", "--max-rows", str(PREVIEW_ROWS)] if preview else ["sql"]
+        if starts_with_query(sql, BEGIN_QUERY):
+            args.append("--script")
         args.extend(self.query_options)
-        return self.run(args, sql.encode("utf-8"), timeout=60 if is_read_query(sql) else None)
+        return self.run(args, sql.encode("utf-8"),
+                        timeout=60 if starts_with_query(sql, READ_QUERY) else None)
 
     def import_csv(self, table, path, text=False, schema=None):
         args = ["import", table, str(path)]

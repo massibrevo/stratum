@@ -23,6 +23,7 @@ struct Arguments {
     bool directory_set = false;
     bool json = false;
     bool csv = false;
+    bool script = false;
     bool temp_set = false;
     bool threads_set = false;
     QueryOptions query;
@@ -48,6 +49,8 @@ Arguments parse(std::span<char*> args, bool is_import) {
             result.json = true;
         } else if (!is_import && arg == "--csv" && !result.csv && !result.json) {
             result.csv = true;
+        } else if (!is_import && arg == "--script" && !result.script) {
+            result.script = true;
         } else if (is_import && arg == "--schema" && !result.import.schema) {
             result.import.schema = parse_schema(take_value(args, index));
         } else if (is_import && arg == "--replace" && !result.import.replace) {
@@ -342,7 +345,9 @@ void run_database(std::string_view command, std::span<char*> args) {
             std::cout << '\n';
         }
     } else {
-        const auto result = database.execute(options.statement.value_or(statement), options.query);
+        const auto input = options.statement.value_or(statement);
+        const auto result = options.script ? database.execute_script(input, options.query)
+                                           : database.execute(input, options.query);
         if (options.json)
             json_result(result);
         else if (options.csv)

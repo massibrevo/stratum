@@ -69,6 +69,9 @@ struct Plan {
     std::vector<bool> qualify_aliases;
     std::vector<bool> required;
     std::optional<IndexedSearch> indexed;
+    std::vector<std::shared_ptr<PreparedSelect>> expression_queries;
+    std::vector<std::size_t> correlated_fields;
+    bool reads_outer_row = false;
 };
 
 struct PreparedSelect {
@@ -109,7 +112,19 @@ bool is_join_key(const Expr& expr) {
 }
 
 bool metadata_count_query(const Select& query);
-PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context);
+struct OuterScope {
+    std::vector<Field> fields;
+    std::vector<bool> used;
+    const Row* row = nullptr;
+};
+
+PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context,
+                       const std::shared_ptr<OuterScope>& outer = {});
+QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
+                       const QueryOptions& options);
+
+void prepare_subqueries(Expr& expression, Plan& plan, const Scope& scope, QueryContext& context,
+                        const std::shared_ptr<OuterScope>& outer);
 
 RelationPtr derived(std::string name, Select query, const Scope& scope, QueryContext& context) {
     auto relation = std::make_shared<Relation>();
@@ -270,13 +285,18 @@ void resolve_qualify_aliases(Expr& expression, const Select& query, Plan& plan) 
         resolve_qualify_aliases(child, query, plan);
 }
 
-Plan bind_select(Select& query, const Scope& scope, QueryContext& context) {
+Plan bind_select(Select& query, const Scope& scope, QueryContext& context,
+                 const std::shared_ptr<OuterScope>& outer) {
     Plan plan;
+    const auto prepare_nested = [&](Expr& expression) {
+        prepare_subqueries(expression, plan, scope, context, outer);
+    };
     if (query.from)
         add_source(plan, *query.from, scope, context);
     for (auto& join : query.joins) {
         const auto right = plan.sources.size();
         add_source(plan, join.source, scope, context);
+        prepare_nested(join.on);
         bind_expression(join.on, plan.fields);
         require_boolean(join.on);
 
@@ -294,17 +314,24 @@ Plan bind_select(Select& query, const Scope& scope, QueryContext& context) {
         plan.joins.push_back(std::move(joined));
     }
     if (query.where) {
+        prepare_nested(*query.where);
         bind_expression(*query.where, plan.fields);
         require_boolean(*query.where);
     }
-    for (auto& expression : query.group_by)
+    for (auto& expression : query.group_by) {
+        prepare_nested(expression);
         bind_expression(expression, plan.fields);
+    }
+    for (auto& projection : query.projections)
+        prepare_nested(projection.expression);
     bind_projections(query, plan);
     if (query.having) {
+        prepare_nested(*query.having);
         bind_expression(*query.having, plan.fields, &plan.aggregates);
         require_boolean(*query.having);
     }
     if (query.qualify) {
+        prepare_nested(*query.qualify);
         plan.qualify_aliases.resize(query.projections.size());
         resolve_qualify_aliases(*query.qualify, query, plan);
         bind_expression(*query.qualify, plan.fields, &plan.aggregates, &plan.windows);
@@ -312,8 +339,12 @@ Plan bind_select(Select& query, const Scope& scope, QueryContext& context) {
         if (plan.windows.empty())
             invalid("QUALIFY requires a window in the SELECT list or predicate");
     }
+    for (auto& order : query.order_by)
+        prepare_nested(order.expression);
     bind_order(query, plan);
     if (!plan.aggregates.empty() || !query.group_by.empty()) {
+        if (!plan.correlated_fields.empty())
+            invalid("correlation to a grouped outer SELECT requires a derived table");
         for (auto& projection : query.projections) {
             bind_grouped(projection.expression, query.group_by);
         }
@@ -348,6 +379,8 @@ void mark_fields(const Expr& expr, std::vector<bool>& required) {
 
 void mark_fields(const Select& query, Plan& plan) {
     plan.required.resize(plan.fields.size(), false);
+    for (const auto slot : plan.correlated_fields)
+        plan.required[slot] = true;
     const auto mark = [&](const Expr& expression) { mark_fields(expression, plan.required); };
     if (query.where)
         mark(*query.where);
@@ -451,7 +484,8 @@ void bind_approximate(const Select& query, Plan& plan, QueryContext& context) {
         IndexedSearch{std::move(index), *needle, request.probes, *covered, column->slot});
 }
 
-PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context) {
+PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& context,
+                       const std::shared_ptr<OuterScope>& outer) {
     auto scope = inherited;
     std::unordered_set<std::string> names;
     for (auto& common : query.common_tables) {
@@ -496,7 +530,7 @@ PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& conte
 
     // Bind against headers first. A physical column is decoded only when execution needs it.
     const auto count_candidate = metadata_count_query(query);
-    auto plan = bind_select(query, scope, context);
+    auto plan = bind_select(query, scope, context, outer);
     mark_fields(query, plan);
     bind_approximate(query, plan, context);
     const auto metadata_count = count_candidate && plan.sources.front()->scan != nullptr;
@@ -509,9 +543,156 @@ PreparedSelect prepare(Select query, const Scope& inherited, QueryContext& conte
         if (source->definition)
             depth = std::max(depth, source->definition->depth + 1);
     }
+    for (const auto& child : plan.expression_queries)
+        depth = std::max(depth, child->depth + 1);
     if (depth > 48)
         invalid("query depends on too many nested relations");
     return {std::move(query), std::move(plan), std::move(columns), metadata_count, depth, {}, {}};
+}
+
+void bind_outer_column(Expr& expression, const Plan& plan, const std::shared_ptr<OuterScope>& outer) {
+    const auto matches_name = [&](const Field& field) {
+        return field.name == expression.text &&
+               (expression.qualifier.empty() || field.qualifier == expression.qualifier);
+    };
+    if (std::ranges::any_of(plan.fields, [&](const auto& field) {
+            return matches_name(field) ||
+                   (!expression.qualifier.empty() && field.qualifier == expression.qualifier);
+        }))
+        return;
+    std::optional<std::size_t> found;
+    for (std::size_t slot = 0; slot < outer->fields.size(); ++slot) {
+        if (!matches_name(outer->fields[slot]))
+            continue;
+        if (found)
+            invalid("ambiguous outer column '" + expression.text + "'");
+        found = slot;
+    }
+    if (!found)
+        return;
+    expression.kind = ExprKind::outer_column;
+    expression.type = outer->fields[*found].type;
+    outer->used[*found] = true;
+    expression.outer_value = std::make_shared<std::function<Value()>>(
+        [outer, slot = *found] { return outer->row->read(slot); });
+}
+
+void prepare_subqueries(Expr& expression, Plan& plan, const Scope& scope, QueryContext& context,
+                        const std::shared_ptr<OuterScope>& outer) {
+    for (auto& child : expression.args)
+        prepare_subqueries(child, plan, scope, context, outer);
+    if (outer && expression.kind == ExprKind::column)
+        bind_outer_column(expression, plan, outer);
+    if (expression.kind != ExprKind::subquery)
+        return;
+    auto& subquery = *expression.subquery;
+    auto correlation = std::make_shared<OuterScope>(
+        OuterScope{plan.fields, std::vector<bool>(plan.fields.size())});
+    auto prepared = std::make_shared<PreparedSelect>(
+        prepare(std::move(*subquery.query), scope, context, correlation));
+    subquery.query.reset();
+    const auto kind = subquery.kind;
+    if (kind != SubqueryKind::exists) {
+        if (prepared->columns.size() != 1)
+            invalid("an expression subquery must return one column");
+        subquery.value_type = prepared->columns.front().type;
+    } else if (!prepared->query.combination && !prepared->query.distinct &&
+               !prepared->query.approximate && !prepared->query.qualify &&
+               prepared->plan.aggregates.empty() && prepared->plan.windows.empty()) {
+        // The values returned by a simple EXISTS query do not affect its answer.
+        prepared->query.limit = std::min<std::size_t>(prepared->query.limit.value_or(1), 1);
+        prepared->query.order_by.clear();
+        for (auto& item : prepared->query.projections)
+            item.expression = Expr{};
+        std::fill(prepared->plan.required.begin(), prepared->plan.required.end(), false);
+        mark_fields(prepared->query, prepared->plan);
+    }
+    plan.expression_queries.push_back(prepared);
+    for (std::size_t slot = 0; slot < correlation->used.size(); ++slot)
+        if (correlation->used[slot])
+            plan.correlated_fields.push_back(slot);
+    prepared->plan.reads_outer_row = std::ranges::any_of(correlation->used, [](bool value) {
+        return value;
+    });
+    if (prepared->plan.reads_outer_row) {
+        if (!prepared->plan.expression_queries.empty() ||
+            std::ranges::any_of(prepared->plan.sources,
+                                [](const auto& source) { return source->definition != nullptr; }))
+            invalid("correlated subqueries require direct table sources and no nested subqueries");
+        subquery.evaluate = [&context, prepared = std::move(prepared), correlation, kind]
+                                (const Value* needle, const Row& caller) -> Value {
+            correlation->row = &caller;
+            const auto prior_memory = context.resources.available();
+            QueryOptions options;
+            if (kind != SubqueryKind::membership)
+                options.max_rows = 1;
+            auto result = run_select(*prepared, context, options);
+            correlation->row = nullptr;
+            // These subplans cannot materialize and retain another query's output.
+            if (context.resources.bounded())
+                context.resources.release(prior_memory - context.resources.available());
+            if (kind == SubqueryKind::exists)
+                return result.rows.empty() ? Boolean::false_value : Boolean::true_value;
+            if (kind == SubqueryKind::scalar) {
+                if (result.truncated)
+                    invalid("scalar subquery returned more than one row");
+                return result.rows.empty() ? Value{} : std::move(result.rows.front().front());
+            }
+            if (result.rows.empty())
+                return Boolean::false_value;
+            if (stratum::is_null(*needle))
+                return {};
+            bool has_null = false;
+            for (const auto& row : result.rows) {
+                has_null |= stratum::is_null(row.front());
+                if (ValueEqual{}(row.front(), *needle))
+                    return Boolean::true_value;
+            }
+            return has_null ? Value{} : Value{Boolean::false_value};
+        };
+        return;
+    }
+
+    struct ValuePointerHash {
+        std::size_t operator()(const Value* value) const { return ValueHash{}(*value); }
+    };
+    struct ValuePointerEqual {
+        bool operator()(const Value* a, const Value* b) const { return ValueEqual{}(*a, *b); }
+    };
+    subquery.evaluate =
+        [&context, prepared = std::move(prepared), kind, cached = std::optional<QueryResult>{},
+         values = std::unordered_set<const Value*, ValuePointerHash, ValuePointerEqual>{},
+         has_null = false](const Value* needle, const Row&) mutable -> Value {
+        if (!cached) {
+            QueryOptions result_options;
+            if (kind != SubqueryKind::membership)
+                result_options.max_rows = 1;
+            cached.emplace(run_select(*prepared, context, result_options));
+            if (kind == SubqueryKind::membership) {
+                for (const auto& row : cached->rows) {
+                    if (stratum::is_null(row.front()))
+                        has_null = true;
+                    else if (values.insert(&row.front()).second)
+                        context.resources.retain(sizeof(const Value*) + 48);
+                }
+            }
+        }
+        const auto empty = cached->rows.empty();
+        if (kind == SubqueryKind::exists)
+            return empty ? Boolean::false_value : Boolean::true_value;
+        if (kind == SubqueryKind::scalar) {
+            if (cached->truncated)
+                invalid("scalar subquery returned more than one row");
+            return empty ? Value{} : cached->rows.front().front();
+        }
+        if (empty)
+            return Boolean::false_value;
+        if (stratum::is_null(*needle))
+            return {};
+        if (values.contains(needle))
+            return Boolean::true_value;
+        return has_null ? Value{} : Value{Boolean::false_value};
+    };
 }
 
 std::string source_summary(const Plan& plan, std::size_t index) {
@@ -572,6 +753,10 @@ void describe_plan(const PreparedSelect& prepared, std::vector<std::vector<Value
             append("Materialize " + source->name);
             describe_plan(*source->definition, rows, described, indent + "  ");
         }
+    }
+    for (const auto& child : plan.expression_queries) {
+        append("Evaluate expression subquery");
+        describe_plan(*child, rows, described, indent + "  ");
     }
     if (prepared.metadata_count) {
         append("Count rows from table metadata");
@@ -1320,9 +1505,6 @@ bool metadata_count_query(const Select& query) {
            expr.args[0].qualifier.empty();
 }
 
-QueryResult run_select(PreparedSelect& prepared, QueryContext& context,
-                       const QueryOptions& options);
-
 void load_fields(Plan& plan, QueryContext& context) {
     for (auto& relation : plan.sources) {
         if (relation->definition && !relation->materialized) {
@@ -1346,7 +1528,8 @@ void load_fields(Plan& plan, QueryContext& context) {
 std::optional<std::int64_t> parallel_count(const PreparedSelect& prepared, QueryContext& context) {
     const auto& query = prepared.query;
     const auto& plan = prepared.plan;
-    if (context.options.threads <= 1 || plan.sources.size() != 1 || !query.where || query.having ||
+    if (context.options.threads <= 1 || plan.reads_outer_row || !plan.expression_queries.empty() ||
+        plan.sources.size() != 1 || !query.where || query.having ||
         query.qualify ||
         query.distinct || !query.group_by.empty() || !query.order_by.empty() || query.offset != 0 ||
         query.projections.size() != 1 || plan.aggregates.size() != 1 ||

@@ -51,6 +51,7 @@ Install with `cmake --install build/release --prefix "$PWD/build/install"`. C++ 
 - SQL set operations and inner, left, right, full outer, and cross joins.
 - Exact vector search and persistent IVF indexes for cosine and Euclidean queries, with append-aware search and incremental refresh. [Vector search guide](docs/vector-search.md)
 - Ranking windows, running totals, moving averages, and `QUALIFY` for top results within each group.
+- Scalar and correlated subqueries, and atomic multi-table transaction scripts in the CLI and Workbench.
 - `CREATE TABLE`, `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `SHOW TABLES`, and `DESCRIBE`.
 - Immutable column blocks that can skip irrelevant rows, incremental CSV imports, and metadata-only counts.
 - Optional row and working-memory budgets, disk-backed sorts and equality joins, and parallel filtered counts.

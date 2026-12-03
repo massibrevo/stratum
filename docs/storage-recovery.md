@@ -30,6 +30,8 @@ Migration of a legacy table materializes that table once. The first append to a 
 
 ## Operating limits
 
-Use one version of Stratum against a given database directory. The durability protocol is tested on local Linux and macOS filesystems. It depends on the filesystem and storage honoring synchronization and atomic replacement. If an I/O error is returned during publication, verify the table before retrying an append. A database has one active writer, and a commit changes one table at a time.
+Use one version of Stratum against a given database directory. The durability protocol is tested on local Linux and macOS filesystems. It depends on the filesystem and storage honoring synchronization, atomic replacement, and hard links within the database directory. If an I/O error is returned during publication, verify the database before retrying. A database has one active writer. A standalone SQL statement publishes one table change. An explicit transaction publishes all its changes together.
 
 Retired and interrupted blocks stay on disk so an in-flight reader can reference an earlier manifest. A verified backup contains only live blocks. To reclaim the space, move clients to a fresh verified copy while writers are stopped and retire the original directory. SQL `UPDATE`, filtered `DELETE`, and legacy migration may materialize an entire table.
+
+The first explicit transaction commit upgrades the root catalog marker to version 2. Open that directory with a transaction-aware build. The marker points to the committed generation. Older generations stay on disk for concurrent readers. An interrupted writer may leave an unpublished generation, which readers ignore. Verified backups include only the active generation's table data. [Transaction syntax](sql-support.md#transactions-and-scripts)

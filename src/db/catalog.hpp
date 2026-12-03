@@ -50,8 +50,11 @@ class Catalog {
     Catalog() = default;
     explicit Catalog(const std::filesystem::path& directory);
 
-    [[nodiscard]] FileLock lock_writer() const;
-    [[nodiscard]] bool persistent() const { return !directory_.empty(); }
+    [[nodiscard]] std::unique_ptr<FileLock> lock_writer() const;
+    [[nodiscard]] bool persistent() const { return !root_.empty(); }
+    void refresh() const;
+    [[nodiscard]] std::filesystem::path stage_generation() const;
+    void publish_generation(const std::filesystem::path& staged) const;
     [[nodiscard]] std::shared_ptr<const Table> load(std::string_view name) const;
     [[nodiscard]] std::shared_ptr<TableScan> open_scan(std::string_view name) const;
     [[nodiscard]] bool contains(std::string_view name) const;
@@ -80,7 +83,8 @@ class Catalog {
     [[nodiscard]] std::filesystem::path table_path(std::string_view name) const;
     [[nodiscard]] std::filesystem::path index_path(std::string_view name) const;
 
-    std::filesystem::path directory_;
+    std::filesystem::path root_;
+    mutable std::filesystem::path directory_;
     std::map<std::string, std::shared_ptr<const Table>, std::less<>> tables_;
 };
 
