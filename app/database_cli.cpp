@@ -166,6 +166,8 @@ void cell(std::ostream& output, const Value& value, bool json) {
                     json_string(output, data);
                 else
                     write_text(output, data);
+            } else if constexpr (std::same_as<T, DenseVector>) {
+                output << format_vector(data);
             } else if constexpr (std::same_as<T, std::int64_t>) {
                 if (json)
                     output << '"';
@@ -217,8 +219,12 @@ void json_result(const QueryResult& result) {
               << ",\"storageBytesRead\":" << result.metrics.storage_bytes_read
               << ",\"blocksSkipped\":" << result.metrics.blocks_skipped
               << ",\"spillBytesWritten\":" << result.metrics.spill_bytes_written
-              << ",\"scanWorkers\":" << result.metrics.scan_workers << ",\"elapsedMs\":" << elapsed
-              << "}}\n";
+              << ",\"scanWorkers\":" << result.metrics.scan_workers
+              << ",\"vectorCandidates\":" << result.metrics.vector_candidates
+              << ",\"vectorListsProbed\":" << result.metrics.vector_lists_probed
+              << ",\"vectorIndexBytesRead\":" << result.metrics.vector_index_bytes
+              << ",\"vectorTailRowsScanned\":" << result.metrics.vector_tail_rows_scanned
+              << ",\"elapsedMs\":" << elapsed << "}}\n";
 }
 
 void text_result(const QueryResult& result) {
@@ -272,6 +278,8 @@ void csv_result(const QueryResult& result) {
             const auto& value = row[index];
             if (const auto* text = std::get_if<std::string>(&value))
                 csv_text(*text);
+            else if (const auto* vector = std::get_if<DenseVector>(&value))
+                csv_text(format_vector(*vector));
             else if (!is_null(value))
                 cell(std::cout, value, false);
         }

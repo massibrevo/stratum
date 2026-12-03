@@ -133,6 +133,57 @@ class Statements {
         return changed(0);
     }
 
+    QueryResult operator()(const CreateVectorIndex& create) const {
+        VectorMetric metric;
+        if (create.metric == "cosine")
+            metric = VectorMetric::cosine;
+        else if (create.metric == "l2")
+            metric = VectorMetric::l2;
+        else
+            sql_error("IVF metric must be 'cosine' or 'l2'");
+        const auto result = catalog_.create_index(
+            create.name, create.table, create.column, metric, create.lists, create.replace,
+            options_.max_memory_bytes.value_or(default_index_memory), options_.max_scan_rows);
+        return changed(result.rows, result.visits);
+    }
+
+    QueryResult operator()(const DropIndex& drop) const {
+        catalog_.drop_index(drop.name, drop.if_exists);
+        return changed(0);
+    }
+
+    QueryResult operator()(const RefreshIndex& refresh) const {
+        const auto result = catalog_.refresh_index(
+            refresh.name, options_.max_memory_bytes.value_or(default_index_memory),
+            options_.max_scan_rows);
+        return changed(result.rows, result.visits);
+    }
+
+    QueryResult operator()(ShowIndexes) const {
+        QueryResult result;
+        result.columns = {{"name", DataType::string},   {"table", DataType::string},
+                          {"column", DataType::string}, {"metric", DataType::string},
+                          {"lists", DataType::int64},   {"status", DataType::string}};
+        for (auto& name : catalog_.index_names()) {
+            const auto index =
+                catalog_.open_index(name, options_.max_memory_bytes.value_or(default_index_memory));
+            std::string status = "stale";
+            if (catalog_.contains(index->table())) {
+                const auto table = catalog_.open_scan(index->table());
+                if (table->segmented() &&
+                    index->covered_rows(table->segmented()->manifest()) == index->rows())
+                    status = index->rows() == table->row_count() ? "ready" : "append_pending";
+            }
+            if (!append(result,
+                        {std::move(name), std::string(index->table()), std::string(index->column()),
+                         std::string(index->metric() == VectorMetric::cosine ? "cosine" : "l2"),
+                         static_cast<std::int64_t>(index->lists()),
+                         std::move(status)}))
+                break;
+        }
+        return result;
+    }
+
     QueryResult operator()(Insert insert) const {
         const auto lock = catalog_.lock_writer();
         const Schema schema = catalog_.open_scan(insert.table)->schema();
@@ -267,7 +318,11 @@ class Statements {
                           {"type", DataType::string},
                           {"nullable", DataType::boolean}};
         for (const auto& column : scan->schema().columns()) {
-            if (!append(result, {column.name, std::string(type_name(column.type)),
+            auto type = std::string(type_name(column.type));
+            if (column.dimensions != 0)
+                type += "(" + std::to_string(column.dimensions) + ")";
+
+            if (!append(result, {column.name, std::move(type),
                                  column.nullable ? Boolean::true_value : Boolean::false_value}))
                 break;
         }

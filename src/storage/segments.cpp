@@ -22,7 +22,7 @@ constexpr std::string_view signature = "STRATUM SEGMENTS 1\n";
 constexpr std::size_t max_manifest_bytes = 64U * 1024U * 1024U;
 constexpr std::size_t max_columns = 4096;
 constexpr std::array types{DataType::int64, DataType::double_precision, DataType::boolean,
-                           DataType::string};
+                           DataType::string, DataType::vector};
 
 [[noreturn]] void malformed(const char* reason) {
     throw Error(ErrorCode::database_format, std::string("invalid segment manifest: ") + reason);
@@ -92,10 +92,11 @@ Value decode_bound(DataType type, std::uint64_t bits) {
 }
 
 bool same_schema(const Schema& a, const Schema& b) {
-    return std::ranges::equal(
-        a.columns(), b.columns(), [](const ColumnDefinition& x, const ColumnDefinition& y) {
-            return x.name == y.name && x.type == y.type && x.nullable == y.nullable;
-        });
+    return std::ranges::equal(a.columns(), b.columns(),
+                              [](const ColumnDefinition& x, const ColumnDefinition& y) {
+                                  return x.name == y.name && x.type == y.type &&
+                                         x.nullable == y.nullable && x.dimensions == y.dimensions;
+                              });
 }
 
 std::size_t row_memory(std::span<const Value> row) {
@@ -105,6 +106,11 @@ std::size_t row_memory(std::span<const Value> row) {
             if (string->size() > std::numeric_limits<std::size_t>::max() - bytes)
                 throw Error(ErrorCode::resource_limit, "row exceeds addressable size");
             bytes += string->size();
+        } else if (const auto* vector = std::get_if<DenseVector>(&cell)) {
+            const auto size = vector->elements().size_bytes();
+            if (size > std::numeric_limits<std::size_t>::max() - bytes)
+                throw Error(ErrorCode::resource_limit, "row exceeds addressable size");
+            bytes += size;
         }
     }
     return bytes;
@@ -151,7 +157,11 @@ Manifest read_manifest(const std::filesystem::path& path) {
         if (!(input >> std::quoted(name) >> type >> nullable) || name.size() > 65536 ||
             type >= types.size())
             malformed("invalid column schema");
-        schema.push_back({std::move(name), types[type], nullable});
+        std::size_t dimensions = 0;
+        if (types[type] == DataType::vector &&
+            (!(input >> dimensions) || dimensions > max_vector_dimensions))
+            malformed("invalid vector dimensions");
+        schema.push_back({std::move(name), types[type], nullable, dimensions});
     }
     std::vector<Segment> blocks;
     blocks.reserve(count);
@@ -193,7 +203,10 @@ void write_manifest(const std::filesystem::path& path, const Manifest& manifest)
     stream << signature << manifest.schema.size() << ' ' << manifest.blocks.size() << '\n';
     for (const auto& column : manifest.schema.columns()) {
         const auto type = std::ranges::find(types, column.type) - types.begin();
-        stream << std::quoted(column.name) << ' ' << type << ' ' << column.nullable << '\n';
+        stream << std::quoted(column.name) << ' ' << type << ' ' << column.nullable;
+        if (column.type == DataType::vector)
+            stream << ' ' << column.dimensions;
+        stream << '\n';
     }
     for (const auto& block : manifest.blocks) {
         stream << block.name << ' ' << block.end;

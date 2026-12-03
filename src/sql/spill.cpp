@@ -43,6 +43,8 @@ std::size_t encoded_size(const std::vector<Value>& values) {
                     return 0;
                 else if constexpr (std::same_as<T, std::string>)
                     return sizeof(std::size_t) + item.size();
+                else if constexpr (std::same_as<T, DenseVector>)
+                    return sizeof(std::size_t) + item.elements().size_bytes();
                 else
                     return sizeof(T);
             },
@@ -61,6 +63,11 @@ void encode(std::ostream& output, const std::vector<Value>& values) {
                 if constexpr (std::same_as<T, std::string>) {
                     write(output, item.size());
                     output.write(item.data(), static_cast<std::streamsize>(item.size()));
+                } else if constexpr (std::same_as<T, DenseVector>) {
+                    const auto elements = item.elements();
+                    write(output, elements.size());
+                    output.write(reinterpret_cast<const char*>(elements.data()),
+                                 static_cast<std::streamsize>(elements.size_bytes()));
                 } else if constexpr (!std::same_as<T, std::monostate>) {
                     write(output, item);
                 }
@@ -99,6 +106,20 @@ std::vector<Value> decode(std::istream& input, std::size_t& remaining) {
             if (!input.read(text.data(), static_cast<std::streamsize>(length)))
                 io_failure();
             values.emplace_back(std::move(text));
+            break;
+        }
+        case 5: {
+            const auto width = read<std::size_t>(input);
+            if (width == 0 || width > max_vector_dimensions)
+                io_failure();
+            if (width > remaining / sizeof(double))
+                memory_failure();
+            remaining -= width * sizeof(double);
+            std::vector<double> elements(width);
+            if (!input.read(reinterpret_cast<char*>(elements.data()),
+                            static_cast<std::streamsize>(width * sizeof(double))))
+                io_failure();
+            values.emplace_back(DenseVector(std::move(elements)));
             break;
         }
         default:

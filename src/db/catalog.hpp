@@ -10,6 +10,7 @@
 
 #include "storage/files.hpp"
 #include "storage/segments.hpp"
+#include "storage/vector_index.hpp"
 
 namespace stratum::detail {
 
@@ -55,6 +56,9 @@ class Catalog {
     [[nodiscard]] std::shared_ptr<TableScan> open_scan(std::string_view name) const;
     [[nodiscard]] bool contains(std::string_view name) const;
     [[nodiscard]] std::vector<std::string> names() const;
+    [[nodiscard]] std::vector<std::string> index_names() const;
+    [[nodiscard]] std::unique_ptr<VectorIndex>
+    open_index(std::string_view name, std::size_t memory = default_index_memory) const;
 
     // Persistent callers hold a FileLock across the read, change, and commit.
     void put(std::string_view name, Table table);
@@ -64,9 +68,17 @@ class Catalog {
     void backup(const std::filesystem::path& destination) const;
     void verify() const;
     void drop(std::string_view name);
+    IndexBuildResult create_index(std::string_view name, std::string_view table,
+                                  std::string_view column, VectorMetric metric, std::size_t lists,
+                                  bool replace, std::size_t memory,
+                                  std::optional<std::size_t> max_scan_rows);
+    IndexBuildResult refresh_index(std::string_view name, std::size_t memory,
+                                   std::optional<std::size_t> max_scan_rows);
+    void drop_index(std::string_view name, bool if_exists);
 
   private:
     [[nodiscard]] std::filesystem::path table_path(std::string_view name) const;
+    [[nodiscard]] std::filesystem::path index_path(std::string_view name) const;
 
     std::filesystem::path directory_;
     std::map<std::string, std::shared_ptr<const Table>, std::less<>> tables_;

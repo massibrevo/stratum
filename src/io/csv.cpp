@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "io/numeric.hpp"
+#include "io/vector_text.hpp"
 #include "storage/builder.hpp"
 #include "storage/segments.hpp"
 #include "stratum/error.hpp"
@@ -95,6 +96,16 @@ Boolean parse_boolean(std::string_view text, std::size_t record, std::size_t fie
     invalid_value(record, field, column, "expected true, false, 1, or 0");
 }
 
+DenseVector parse_vector(std::string_view text, std::size_t record, std::size_t field,
+                         const ColumnDefinition& column) {
+    auto parsed = parse_vector_text(text);
+    if (!parsed)
+        invalid_value(record, field, column, "expected a bracketed array of finite numbers");
+    if (column.dimensions != 0 && parsed->elements().size() != column.dimensions)
+        invalid_value(record, field, column, "wrong vector dimensions");
+    return std::move(*parsed);
+}
+
 void append_value(Column::Storage& buffer, std::string& text, std::size_t record, std::size_t field,
                   const ColumnDefinition& column) {
     std::visit(
@@ -105,6 +116,8 @@ void append_value(Column::Storage& buffer, std::string& text, std::size_t record
                 values.push_back(parse_int64(text, record, field, column));
             } else if constexpr (std::same_as<T, double>) {
                 values.push_back(parse_double(text, record, field, column));
+            } else if constexpr (std::same_as<T, DenseVector>) {
+                values.push_back(parse_vector(text, record, field, column));
             } else {
                 values.push_back(parse_boolean(text, record, field, column));
             }
@@ -186,6 +199,8 @@ Value typed_value(std::string& text, const ColumnDefinition& column, std::size_t
         return parse_double(text, record, field, column);
     case DataType::boolean:
         return parse_boolean(text, record, field, column);
+    case DataType::vector:
+        return parse_vector(text, record, field, column);
     }
     throw Error(ErrorCode::invalid_schema, "unknown CSV column type");
 }

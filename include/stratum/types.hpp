@@ -1,11 +1,16 @@
 #pragma once
 
+#include <compare>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace stratum {
 
@@ -21,6 +26,7 @@ enum class DataType {
     double_precision, ///< Double-precision floating point.
     boolean,          ///< Byte-sized Boolean.
     string,           ///< Owned string of bytes.
+    vector,           ///< Dense vector of finite double-precision numbers.
 };
 
 /** Returns the spelling used by the CLI for a column type. */
@@ -34,14 +40,38 @@ enum class DataType {
         return "bool";
     case DataType::string:
         return "string";
+    case DataType::vector:
+        return "vector";
     }
     return "unknown";
 }
 
+inline constexpr std::size_t max_vector_dimensions = 16384;
+
+/** An immutable dense vector. Copies share the component buffer. */
+class DenseVector {
+  public:
+    /** Creates the empty placeholder used for NULL vector cells. */
+    DenseVector() = default;
+    /** Takes a nonempty buffer of finite components. */
+    explicit DenseVector(std::vector<double> elements);
+
+    [[nodiscard]] std::span<const double> elements() const noexcept;
+    [[nodiscard]] bool operator==(const DenseVector& other) const noexcept;
+    [[nodiscard]] std::strong_ordering operator<=>(const DenseVector& other) const noexcept;
+
+  private:
+    std::shared_ptr<const std::vector<double>> elements_;
+};
+
+/** Serializes an embedding as a bracketed numeric array. */
+[[nodiscard]] std::string format_vector(const DenseVector& vector);
+
 /** Constrains typed access to the exact types held by column buffers. */
 template <typename T>
-concept ColumnValue = std::same_as<T, std::int64_t> || std::same_as<T, double> ||
-                      std::same_as<T, Boolean> || std::same_as<T, std::string>;
+concept ColumnValue =
+    std::same_as<T, std::int64_t> || std::same_as<T, double> || std::same_as<T, Boolean> ||
+    std::same_as<T, std::string> || std::same_as<T, DenseVector>;
 
 /** Maps a concrete C++ column element to its Stratum type. */
 template <ColumnValue T> [[nodiscard]] constexpr DataType data_type_of() noexcept {
@@ -51,13 +81,15 @@ template <ColumnValue T> [[nodiscard]] constexpr DataType data_type_of() noexcep
         return DataType::double_precision;
     } else if constexpr (std::same_as<T, Boolean>) {
         return DataType::boolean;
-    } else {
+    } else if constexpr (std::same_as<T, std::string>) {
         return DataType::string;
+    } else {
+        return DataType::vector;
     }
 }
 
 /** An owned scalar, with std::monostate representing SQL NULL. */
-using Value = std::variant<std::monostate, std::int64_t, double, Boolean, std::string>;
+using Value = std::variant<std::monostate, std::int64_t, double, Boolean, std::string, DenseVector>;
 
 /** Reports whether a scalar represents SQL NULL. */
 [[nodiscard]] inline bool is_null(const Value& value) noexcept {

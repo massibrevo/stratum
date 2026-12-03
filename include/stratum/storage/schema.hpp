@@ -13,9 +13,10 @@ namespace stratum {
 
 /** Metadata for one column in schema order. */
 struct ColumnDefinition {
-    std::string name;     ///< Case-sensitive column name.
-    DataType type;        ///< Type required of the corresponding buffer.
-    bool nullable = true; ///< Whether SQL NULL is allowed.
+    std::string name;           ///< Case-sensitive column name.
+    DataType type;              ///< Type required of the corresponding buffer.
+    bool nullable = true;       ///< Whether SQL NULL is allowed.
+    std::size_t dimensions = 0; ///< Fixed vector width, or zero for variable width.
 };
 
 /** Ordered column definitions with nonempty, unique, case-sensitive names. */

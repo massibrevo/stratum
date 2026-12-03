@@ -143,3 +143,70 @@ docker run --rm --memory=64m --memory-swap=64m --cpus=2 --read-only --network no
 ```
 
 In the Linux arm64 run, the full scan consumed 148,999,773 logical snapshot bytes. The filtered count skipped 23 blocks, visited 97,792 rows, and consumed 787,786 logical snapshot bytes. The external sort wrote data to disk, returned the same rows as the in-memory sort, and cleaned up its temporary files.
+
+## v0.4.0 persistent vector search
+
+The benchmark imports 32,768 synthetic 32-dimensional vectors, builds a 16-list cosine IVF index, and runs 16 top-10 queries. Each timed SQL statement runs in a fresh CLI process after one warm-up per mode. Latencies are medians of the engine interval, excluding startup. Recall is the mean fraction of the exact top 10 returned by indexed search. The benchmark checks that requesting all lists reproduces the exact result for every query.
+
+```sh
+cmake --preset release
+cmake --build --preset release
+python3 scripts/benchmark_vector_index.py --binary build/release/stratum
+python3 scripts/benchmark_vector_index.py --binary build/release/stratum --shuffle
+python3 scripts/benchmark_vector_index.py --binary build/release/stratum --shuffle --cluster-strength 0.6
+```
+
+Measured on 2026-12-03 on the Apple M3 Pro with Apple Clang 21.0.0, macOS 27.2, and the Release preset. The operating system's file cache was uncontrolled. The index occupied 266,949 bytes in each run. Snapshot bytes exclude index reads.
+
+| Input | Search | Recall@10 | Median rows scored | Median snapshot bytes read | Median engine time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Clusters stored together | Exact | 100% | 32,768 | 8,914,109 | 28.45 ms |
+| Clusters stored together | 1 probe | 100% | 2,048 | 1,114,660 | 3.61 ms |
+| Same vectors, shuffled storage | Exact | 100% | 32,768 | 8,914,087 | 28.37 ms |
+| Same vectors, shuffled storage | 1 probe | 100% | 2,048 | 8,914,087 | 25.75 ms |
+| Overlapping clusters, shuffled storage | Exact | 100% | 32,768 | 8,914,087 | 28.73 ms |
+| Overlapping clusters, shuffled storage | 1 probe | 91.25% | 2,078.5 | 8,914,087 | 25.26 ms |
+| Overlapping clusters, shuffled storage | 4 probes | 97.50% | 8,351.5 | 8,914,087 | 25.79 ms |
+
+With the same vectors shuffled across blocks, one probe still reduced scoring work by 94% but touched every block. The overlapping-cluster run shows how increasing the probe count recovered more exact neighbors. Both effects depend on the embedding distribution and storage order.
+
+### Appending and refreshing
+
+The append benchmark starts with the same clustered dataset and adds 2,048 vectors to the indexed table. A one-probe query looks for one of the new vectors before and after refresh. A full rebuild on the same table provides a baseline. Each command runs in a fresh CLI process.
+
+```sh
+for run in 1 2 3; do
+  python3 scripts/benchmark_vector_index.py --binary build/release/stratum --append-rows 2048
+done
+```
+
+Medians over three runs on the same Apple M3 Pro Release configuration are below. During refresh, SQL row visits cover the new embeddings. Refresh also streams the existing posting lists while publishing the new index file.
+
+| Operation | Median rows visited | Median engine time |
+| --- | ---: | ---: |
+| One-probe query while append is pending | 4,096 | 5.23 ms |
+| Incremental refresh | 2,048 | 9.25 ms |
+| One-probe query after refresh | 2,176 | 4.95 ms |
+| Full rebuild | 69,632 | 67.98 ms |
+
+## v0.4.0 moving aggregate window
+
+The workload computes a 32-row moving integer sum across eight partitions and reduces the 100,000 window results to a checksum. The checksum is `-6418192`, independently verified with a Python deque for each partition. Measured on 2026-12-03 on the Apple M3 Pro Release configuration. Median engine time was 42.39 ms over three fresh CLI runs after one warm-up, with a 128 MiB configured query budget.
+
+```sh
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+python3 - <<'PY' > "$scratch/events.csv"
+print("id,grp,amount")
+for i in range(100000):
+    print(i, i % 8, i % 97 - 50, sep=",")
+PY
+build/release/stratum import events "$scratch/events.csv" --db "$scratch/db" \
+  --schema id:int64,grp:int64,amount:int64
+build/release/stratum sql --db "$scratch/db" --json --max-memory-bytes 134217728 '
+  SELECT SUM(total) FROM (
+    SELECT SUM(amount) OVER (
+      PARTITION BY grp ORDER BY id ROWS BETWEEN 31 PRECEDING AND CURRENT ROW
+    ) AS total FROM events
+  ) AS rolling'
+```

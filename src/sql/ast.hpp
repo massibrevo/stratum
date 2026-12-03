@@ -22,6 +22,9 @@ enum class ExprKind {
     column_slot,
     group_slot,
     aggregate_slot,
+    window,
+    window_slot,
+    projection_slot,
 };
 
 enum class Operation {
@@ -60,6 +63,33 @@ enum class Operation {
     coalesce,
     case_,
     cast,
+    make_vector,
+    vector_dims,
+    vector_normalize,
+    vector_l2,
+    vector_cosine_distance,
+    vector_cosine_similarity,
+    vector_dot,
+    vector_negative_dot,
+};
+
+struct SortDirection {
+    bool descending = false;
+    bool nulls_first = false;
+};
+
+enum class FrameUnit { rows, range, groups };
+enum class FrameBoundary { unbounded_preceding, preceding, current, following, unbounded_following };
+
+struct FrameBound {
+    FrameBoundary kind;
+    std::size_t offset = 0;
+};
+
+struct WindowFrame {
+    FrameUnit unit = FrameUnit::range;
+    FrameBound first{FrameBoundary::unbounded_preceding};
+    FrameBound last{FrameBoundary::current};
 };
 
 struct Expr {
@@ -74,6 +104,12 @@ struct Expr {
     std::optional<DataType> type;
     Operation operation = Operation::none;
     bool distinct = false;
+    bool filtered = false;
+    std::size_t dimensions = 0;
+    std::size_t partition_keys = 0;
+    std::size_t window_arguments = 0;
+    std::vector<SortDirection> window_order;
+    WindowFrame window_frame;
 };
 
 struct Projection {
@@ -95,10 +131,12 @@ struct CommonTable {
     std::unique_ptr<Select> query;
 };
 
+enum class JoinKind { inner, left, right, full, cross };
+
 struct Join {
     Source source;
     Expr on;
-    bool left = false;
+    JoinKind kind;
 };
 
 struct Order {
@@ -108,16 +146,33 @@ struct Order {
     std::optional<std::size_t> projection;
 };
 
+enum class SetKind { unite, intersect, except };
+
+struct SetQuery {
+    SetKind kind;
+    bool all;
+    std::unique_ptr<Select> left;
+    std::unique_ptr<Select> right;
+};
+
+struct ApproximateSearch {
+    std::string index;
+    std::size_t probes;
+};
+
 struct Select {
     std::vector<CommonTable> common_tables;
+    std::optional<SetQuery> combination;
     std::vector<Projection> projections;
     std::optional<Source> from;
     std::vector<Join> joins;
     std::optional<Expr> where;
     std::vector<Expr> group_by;
     std::optional<Expr> having;
+    std::optional<Expr> qualify;
     std::vector<Order> order_by;
     std::optional<std::size_t> limit;
+    std::optional<ApproximateSearch> approximate;
     std::size_t offset = 0;
     bool distinct = false;
     bool explain = false;
@@ -128,6 +183,24 @@ struct Create {
     std::vector<ColumnDefinition> columns;
     bool if_not_exists = false;
     std::optional<Select> select;
+};
+
+struct CreateVectorIndex {
+    std::string name;
+    std::string table;
+    std::string column;
+    std::string metric = "cosine";
+    std::size_t lists = 16;
+    bool replace = false;
+};
+
+struct DropIndex {
+    std::string name;
+    bool if_exists;
+};
+
+struct RefreshIndex {
+    std::string name;
 };
 
 struct Drop {
@@ -159,11 +232,13 @@ struct Delete {
 };
 
 struct ShowTables {};
+struct ShowIndexes {};
 struct Describe {
     std::string table;
 };
 
-using Statement = std::variant<Select, Create, Drop, Insert, Update, Delete, ShowTables, Describe>;
+using Statement = std::variant<Select, Create, Drop, CreateVectorIndex, DropIndex, RefreshIndex,
+                               Insert, Update, Delete, ShowTables, ShowIndexes, Describe>;
 inline constexpr std::size_t max_sql_bytes = 1024 * 1024;
 
 [[nodiscard]] Statement parse_sql(std::string_view sql);

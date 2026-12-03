@@ -76,7 +76,7 @@ void write_text(std::ostream& output, std::string_view text) {
 stratum::DataType parse_type(std::string_view name) {
     using stratum::DataType;
     constexpr std::array supported{DataType::int64, DataType::double_precision, DataType::boolean,
-                                   DataType::string};
+                                   DataType::string, DataType::vector};
     for (const auto type : supported) {
         if (stratum::type_name(type) == name) {
             return type;
@@ -94,8 +94,16 @@ stratum::Schema parse_schema(std::string_view text) {
         if (colon == std::string_view::npos || colon == 0 || colon == entry.size() - 1) {
             throw std::invalid_argument("--schema expects comma-separated NAME:TYPE pairs");
         }
+        auto spelling = entry.substr(colon + 1);
+        std::size_t dimensions = 0;
+        if (spelling.starts_with("vector(") && spelling.ends_with(')')) {
+            dimensions = parse_limit(spelling.substr(7, spelling.size() - 8), "vector dimensions");
+            if (dimensions == 0 || dimensions > max_vector_dimensions)
+                throw std::invalid_argument("vector dimensions must be between 1 and 16384");
+            spelling = "vector";
+        }
         columns.push_back(
-            {std::string(entry.substr(0, colon)), parse_type(entry.substr(colon + 1))});
+            {std::string(entry.substr(0, colon)), parse_type(spelling), true, dimensions});
         if (comma == std::string_view::npos) {
             break;
         }
@@ -162,6 +170,9 @@ void write_cell(const stratum::Column& column, std::size_t row) {
         break;
     case DataType::string:
         write_text(std::cout, column.at<std::string>(row));
+        break;
+    case DataType::vector:
+        std::cout << format_vector(column.at<DenseVector>(row));
         break;
     }
 }

@@ -80,6 +80,25 @@ def main():
         assert result["rows"] == [["50"]], result
         assert result["metrics"]["rowsScanned"] == 4, result
         assert result["metrics"]["storageBytesRead"] > 0, result
+        window = query(port, "SELECT id, SUM(amount) OVER (ORDER BY id ROWS 1 PRECEDING), "
+                             "COUNT(*) FILTER (WHERE amount>20) OVER () FROM sales ORDER BY id")
+        assert window["rows"] == [["1", "20", "1"], ["2", "50", "1"]], window
+
+        vectors = request(port, "/api/import?table=documents&schema=id%3Aint64%2Cembedding%3Avector%283%29",
+                          b'id,embedding\n1,"[1,0,0]"\n2,"[0,1,0]"\n', "application/octet-stream")
+        assert vectors["rows"] == 2, vectors
+        nearest = "SELECT id, embedding FROM documents ORDER BY array_distance(embedding,[1,0,0]) LIMIT 1"
+        assert query(port, nearest)["rows"] == [["1", [1, 0, 0]]]
+        query(port, "CREATE INDEX docs_ivf ON documents USING IVF (embedding) WITH (lists=2, metric='l2')")
+        indexed = nearest + " APPROXIMATE USING INDEX docs_ivf PROBES 1"
+        assert query(port, indexed)["rows"] == [["1", [1, 0, 0]]]
+        assert query(port, "SELECT id FROM documents EXCEPT SELECT 2")["rows"] == [["1"]]
+        query(port, "INSERT INTO documents VALUES (3,[1,1,0])")
+        latest = ("SELECT id FROM documents ORDER BY array_distance(embedding,[1,1,0]), id "
+                  "LIMIT 1 APPROXIMATE USING INDEX docs_ivf PROBES 1")
+        combined = query(port, latest)
+        assert combined["rows"] == [["3"]], combined
+        assert combined["metrics"]["vectorTailRowsScanned"] == 1, combined
 
         compose("exec", "-T", "workbench", "python3", "-c",
                 "import os; assert os.getuid() == 10001; assert os.statvfs('/').f_flag & os.ST_RDONLY")
@@ -90,7 +109,17 @@ def main():
         compose("up", "--detach", "--no-build", "--force-recreate", "workbench")
         wait_for_workbench(port)
         assert query(port, "SELECT COUNT(*) FROM sales")["rows"] == [["2"]]
-        print("Container smoke test passed, including volume persistence.", flush=True)
+        assert query(port, nearest)["rows"] == [["1", [1, 0, 0]]]
+        assert query(port, indexed)["rows"] == [["1", [1, 0, 0]]]
+        assert query(port, latest)["rows"] == [["3"]]
+        assert query(port, "SHOW INDEXES")["rows"][0][5] == "append_pending"
+        refreshed = query(port, "REFRESH INDEX docs_ivf")
+        assert refreshed["affectedRows"] == 1, refreshed
+        combined = query(port, latest)
+        assert combined["rows"] == [["3"]], combined
+        assert combined["metrics"]["vectorTailRowsScanned"] == 0, combined
+        print("Container smoke test passed, including append-aware index persistence and refresh.",
+              flush=True)
     except Exception:
         compose("logs", "workbench", check=False)
         raise

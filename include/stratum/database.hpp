@@ -28,6 +28,10 @@ struct QueryMetrics {
     std::size_t blocks_skipped = 0;        ///< Blocks excluded using persisted statistics.
     std::uint64_t spill_bytes_written = 0; ///< Bytes written to query scratch files.
     std::size_t scan_workers = 1;          ///< Maximum workers used in a parallel scan.
+    std::size_t vector_candidates = 0;     ///< Candidate row IDs selected by vector indexes.
+    std::size_t vector_lists_probed = 0;   ///< IVF lists requested by approximate scans.
+    std::uint64_t vector_index_bytes = 0;  ///< Logical index metadata and posting bytes read.
+    std::size_t vector_tail_rows_scanned = 0; ///< Appended rows visited alongside partial IVF probes.
 };
 
 /** An owned statement result. Mutations report the affected row count. */

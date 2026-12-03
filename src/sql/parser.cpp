@@ -120,9 +120,10 @@ std::vector<Token> lex(std::string_view input) {
                 {TokenKind::number, std::string(input.substr(start, pos - start)), start});
         } else {
             const auto pair = input.substr(start, 2);
-            if (pair == "<=" || pair == ">=" || pair == "<>" || pair == "!=" || pair == "||") {
+            if (pair == "<=" || pair == ">=" || pair == "<>" || pair == "!=" || pair == "||" ||
+                pair == "::") {
                 ++pos;
-            } else if (std::string_view("(),.;+-*/%=<>").find(ch) == std::string_view::npos) {
+            } else if (std::string_view("(),.;+-*/%=<>[]").find(ch) == std::string_view::npos) {
                 syntax(start, "unexpected character");
             }
             tokens.push_back(
@@ -153,10 +154,10 @@ bool clause(const Token& token) {
     if (token.kind != TokenKind::word) {
         return false;
     }
-    constexpr std::array words{"from",      "where",  "group", "having",   "order",
-                               "limit",     "offset", "join",  "inner",    "left",
-                               "right",     "full",   "cross", "on",       "union",
-                               "intersect", "except", "as",    "returning"};
+    constexpr std::array words{"from",      "where",       "group",  "having",    "order",  "limit",
+                               "offset",    "join",        "inner",  "left",      "right",  "full",
+                               "cross",     "on",          "union",  "intersect", "except", "as",
+                               "returning", "approximate", "qualify"};
     return std::ranges::find(words, token.text) != words.end();
 }
 
@@ -231,21 +232,39 @@ class Parser {
     }
 
     Statement statement() {
-        if (at("select") || at("with"))
+        if (at("select") || at("with") || at("("))
             return query();
         if (match("explain")) {
             auto explained = query();
             explained.explain = true;
             return explained;
         }
-        if (match("create"))
+        if (match("create")) {
+            const bool replace = match("or");
+            if (replace)
+                expect("replace");
+            if (match("index"))
+                return vector_index(replace);
+            if (replace)
+                fail("CREATE OR REPLACE here requires INDEX");
             return create();
+        }
         if (match("drop")) {
+            if (match("index")) {
+                const bool if_exists = match("if");
+                if (if_exists)
+                    expect("exists");
+                return DropIndex{name(), if_exists};
+            }
             expect("table");
             const bool if_exists = match("if");
             if (if_exists)
                 expect("exists");
             return Drop{name(), if_exists};
+        }
+        if (match("refresh")) {
+            expect("index");
+            return RefreshIndex{name()};
         }
         if (match("insert"))
             return insert();
@@ -259,30 +278,87 @@ class Parser {
             return result;
         }
         if (match("show")) {
+            if (match("indexes"))
+                return ShowIndexes{};
             expect("tables");
             return ShowTables{};
         }
         if (match("describe") || match("desc"))
             return Describe{name()};
-        fail("expected SELECT, WITH, EXPLAIN, CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, "
-             "SHOW "
-             "TABLES, or DESCRIBE");
+        fail("expected SELECT, WITH, EXPLAIN, CREATE, DROP, REFRESH INDEX, INSERT, UPDATE, "
+             "DELETE, SHOW, or DESCRIBE");
     }
 
-    DataType column_type() {
+    std::pair<DataType, std::size_t> column_type() {
         const auto token = take();
         if (token.kind == TokenKind::word) {
             const std::string_view value = token.text;
             if (value == "int" || value == "int64" || value == "integer" || value == "bigint")
-                return DataType::int64;
-            if (value == "double" || value == "real" || value == "float")
-                return DataType::double_precision;
+                return {DataType::int64, 0};
+            if (value == "double" || value == "real" || value == "float") {
+                if (match("["))
+                    return {DataType::vector, vector_width("]")};
+                return {DataType::double_precision, 0};
+            }
             if (value == "boolean" || value == "bool")
-                return DataType::boolean;
+                return {DataType::boolean, 0};
             if (value == "text" || value == "string" || value == "varchar")
-                return DataType::string;
+                return {DataType::string, 0};
+            if (value == "vector")
+                return {DataType::vector, match("(") ? vector_width(")") : 0};
         }
-        syntax(token.offset, "expected INT64, DOUBLE, BOOLEAN, or TEXT");
+        syntax(token.offset, "expected INT64, DOUBLE, BOOLEAN, TEXT, or VECTOR");
+    }
+
+    std::size_t vector_width(std::string_view closing) {
+        const auto width = count();
+        if (width == 0 || width > max_vector_dimensions)
+            fail("vector dimensions must be between 1 and 16384");
+        expect(closing);
+        return width;
+    }
+
+    Expr make_cast(Expr child, std::size_t offset) {
+        const auto [type, dimensions] = column_type();
+        std::vector<Expr> args;
+        args.push_back(std::move(child));
+        auto result = make_expr(ExprKind::call, offset, "cast", std::move(args));
+        result.type = type;
+        result.dimensions = dimensions;
+        return result;
+    }
+
+    CreateVectorIndex vector_index(bool replace) {
+        CreateVectorIndex request;
+        request.name = name();
+        request.replace = replace;
+        expect("on");
+        request.table = name();
+        expect("using");
+        expect("ivf");
+        expect("(");
+        request.column = name();
+        expect(")");
+        if (match("with")) {
+            expect("(");
+            bool metric = false;
+            bool lists = false;
+            do {
+                const auto option = name();
+                expect("=");
+                if (option == "metric" && !metric && current().kind == TokenKind::string) {
+                    request.metric = take().text;
+                    metric = true;
+                } else if (option == "lists" && !lists) {
+                    request.lists = count();
+                    lists = true;
+                } else {
+                    fail("expected a metric string or a list count, once per option");
+                }
+            } while (match(","));
+            expect(")");
+        }
+        return request;
     }
 
     Create create() {
@@ -300,7 +376,9 @@ class Parser {
         }
         expect("(");
         do {
-            ColumnDefinition column{name(), column_type()};
+            auto column_name = name();
+            const auto [type, dimensions] = column_type();
+            ColumnDefinition column{std::move(column_name), type, true, dimensions};
             if (match("not")) {
                 expect("null");
                 column.nullable = false;
@@ -323,7 +401,7 @@ class Parser {
             } while (match(","));
             expect(")");
         }
-        if (at("select") || at("with")) {
+        if (at("select") || at("with") || at("(")) {
             result.select = query();
             return result;
         }
@@ -403,13 +481,54 @@ class Parser {
                 definitions.push_back(std::move(definition));
             } while (match(","));
         }
-        expect("select");
-        auto result = select(depth);
+        std::size_t operations = 0;
+        auto result = set_expression(depth, operations);
+        if (result.combination)
+            result = select_rows(std::move(result));
+        query_tail(result);
         result.common_tables = std::move(definitions);
         return result;
     }
 
-    Select select(std::size_t depth) {
+    static Select select_rows(Select inner) {
+        Select outer;
+        outer.projections.push_back({make_expr(ExprKind::star, 0), {}});
+        outer.from = Source{{}, "_set_result", std::make_unique<Select>(std::move(inner))};
+        return outer;
+    }
+
+    Select set_expression(std::size_t depth, std::size_t& operations, int minimum = 1) {
+        Select left;
+        if (match("(")) {
+            left = select_rows(query(depth + 1));
+            expect(")");
+        } else {
+            expect("select");
+            left = select_core(depth);
+        }
+        while (at("union") || at("intersect") || at("except")) {
+            const auto precedence = at("intersect") ? 2 : 1;
+            if (precedence < minimum)
+                break;
+            if (++operations > 16)
+                fail("too many set operators in one query");
+            const auto spelling = take().text;
+            const auto kind = spelling == "union"       ? SetKind::unite
+                              : spelling == "intersect" ? SetKind::intersect
+                                                        : SetKind::except;
+            const auto all = match("all");
+            if (!all)
+                match("distinct");
+            auto right = set_expression(depth, operations, precedence + 1);
+            Select combined;
+            combined.combination = SetQuery{kind, all, std::make_unique<Select>(std::move(left)),
+                                            std::make_unique<Select>(std::move(right))};
+            left = std::move(combined);
+        }
+        return left;
+    }
+
+    Select select_core(std::size_t depth) {
         Select result;
         result.distinct = match("distinct");
         if (!result.distinct)
@@ -423,19 +542,33 @@ class Parser {
         } while (match(","));
         if (match("from")) {
             result.from = source(depth);
-            while (at("join") || at("inner") || at("left")) {
-                if (result.joins.size() + 1 >= max_sources) {
+            while (at("join") || at("inner") || at("left") || at("right") || at("full") ||
+                   at("cross")) {
+                if (result.joins.size() + 1 >= max_sources)
                     fail("too many joined tables");
-                }
-                const bool left = match("left");
-                if (left)
-                    match("outer");
+                auto kind = JoinKind::inner;
+                if (match("left"))
+                    kind = JoinKind::left;
+                else if (match("right"))
+                    kind = JoinKind::right;
+                else if (match("full"))
+                    kind = JoinKind::full;
+                else if (match("cross"))
+                    kind = JoinKind::cross;
                 else
                     match("inner");
+                if (kind == JoinKind::left || kind == JoinKind::right || kind == JoinKind::full)
+                    match("outer");
                 expect("join");
                 auto right = source(depth);
-                expect("on");
-                result.joins.push_back({std::move(right), expression(), left});
+                Expr condition;
+                if (kind == JoinKind::cross)
+                    condition.literal = Boolean::true_value;
+                else {
+                    expect("on");
+                    condition = expression();
+                }
+                result.joins.push_back({std::move(right), std::move(condition), kind});
             }
         }
         if (match("where"))
@@ -446,27 +579,45 @@ class Parser {
         }
         if (match("having"))
             result.having = expression();
+        if (match("qualify"))
+            result.qualify = expression();
+        return result;
+    }
+
+    SortDirection direction() {
+        SortDirection ordering;
+        ordering.descending = match("desc");
+        if (!ordering.descending)
+            match("asc");
+        if (match("nulls")) {
+            ordering.nulls_first = match("first");
+            if (!ordering.nulls_first)
+                expect("last");
+        }
+        return ordering;
+    }
+
+    void query_tail(Select& result) {
         if (match("order")) {
             expect("by");
             do {
-                Order item;
-                item.expression = expression();
-                item.descending = match("desc");
-                if (!item.descending)
-                    match("asc");
-                if (match("nulls")) {
-                    item.nulls_first = match("first");
-                    if (!item.nulls_first)
-                        expect("last");
-                }
-                result.order_by.push_back(std::move(item));
+                auto key = expression();
+                const auto sort = direction();
+                result.order_by.push_back(
+                    {std::move(key), sort.descending, sort.nulls_first, std::nullopt});
             } while (match(","));
         }
         if (match("limit"))
             result.limit = count();
         if (match("offset"))
             result.offset = count();
-        return result;
+        if (match("approximate")) {
+            expect("using");
+            expect("index");
+            auto index = name();
+            expect("probes");
+            result.approximate = ApproximateSearch{std::move(index), count()};
+        }
     }
 
     std::vector<Expr> expressions(std::size_t depth = 0) {
@@ -482,6 +633,10 @@ class Parser {
             fail("expression is too deeply nested");
         }
         auto lhs = prefix(depth + 1);
+        while (at("::")) {
+            const auto offset = take().offset;
+            lhs = make_cast(std::move(lhs), offset);
+        }
         while (true) {
             const auto negate_comparison =
                 at("not") && position_ + 1 < tokens_.size() &&
@@ -544,12 +699,86 @@ class Parser {
         return value;
     }
 
+    FrameBound frame_bound() {
+        using enum FrameBoundary;
+        if (match("unbounded")) {
+            if (match("preceding"))
+                return {unbounded_preceding};
+            expect("following");
+            return {unbounded_following};
+        }
+        if (match("current")) {
+            expect("row");
+            return {current};
+        }
+        const auto offset = count();
+        if (match("preceding"))
+            return {preceding, offset};
+        expect("following");
+        return {following, offset};
+    }
+
+    WindowFrame window_frame() {
+        WindowFrame frame;
+        if (match("rows"))
+            frame.unit = FrameUnit::rows;
+        else if (match("groups"))
+            frame.unit = FrameUnit::groups;
+        else if (!match("range"))
+            return frame;
+        const auto between = match("between");
+        frame.first = frame_bound();
+        if (between) {
+            expect("and");
+            frame.last = frame_bound();
+        }
+        return frame;
+    }
+
+    Expr window(Token token, std::vector<Expr> args, bool distinct, bool filtered,
+                std::size_t depth) {
+        expect("(");
+        const auto argument_count = args.size();
+        if (match("partition")) {
+            expect("by");
+            for (auto& key : expressions(depth))
+                args.push_back(std::move(key));
+        }
+        const auto partition_keys = args.size() - argument_count;
+        std::vector<SortDirection> sorting;
+        if (match("order")) {
+            expect("by");
+            do {
+                args.push_back(expression(1, depth));
+                sorting.push_back(direction());
+            } while (match(","));
+        }
+        const auto frame = window_frame();
+        expect(")");
+        auto result =
+            make_expr(ExprKind::window, token.offset, std::move(token.text), std::move(args));
+        result.partition_keys = partition_keys;
+        result.window_arguments = argument_count;
+        result.window_order = std::move(sorting);
+        result.window_frame = frame;
+        result.distinct = distinct;
+        result.filtered = filtered;
+        return result;
+    }
+
     Expr prefix(std::size_t depth) {
         auto token = take();
         if (token.kind == TokenKind::symbol && token.text == "(") {
             auto expr = expression(1, depth);
             expect(")");
             return expr;
+        }
+        if (token.kind == TokenKind::symbol && token.text == "[") {
+            std::vector<Expr> args;
+            if (!at("]"))
+                args = expressions(depth);
+            expect("]");
+            return make_expr(ExprKind::call, token.offset, "vector", std::move(args));
         }
         if ((token.kind == TokenKind::word && token.text == "not") ||
             (token.kind == TokenKind::symbol && (token.text == "+" || token.text == "-"))) {
@@ -599,21 +828,32 @@ class Parser {
         if (token.kind == TokenKind::word && match("(")) {
             std::vector<Expr> args;
             if (token.text == "cast") {
-                args.push_back(expression(1, depth));
+                auto child = expression(1, depth);
                 expect("as");
-                const auto type = column_type();
+                auto result = make_cast(std::move(child), token.offset);
                 expect(")");
-                auto result = make_expr(ExprKind::call, token.offset, "cast", std::move(args));
-                result.type = type;
                 return result;
             }
             const auto distinct = match("distinct");
             if (!at(")"))
                 args = expressions(depth);
             expect(")");
+            const auto filtered = at("filter") && position_ + 1 < tokens_.size() &&
+                                  tokens_[position_ + 1].kind == TokenKind::symbol &&
+                                  tokens_[position_ + 1].text == "(";
+            if (filtered) {
+                take();
+                expect("(");
+                expect("where");
+                args.push_back(expression(1, depth));
+                expect(")");
+            }
+            if (match("over"))
+                return window(std::move(token), std::move(args), distinct, filtered, depth);
             auto result =
                 make_expr(ExprKind::call, token.offset, std::move(token.text), std::move(args));
             result.distinct = distinct;
+            result.filtered = filtered;
             return result;
         }
         if (match(".")) {

@@ -1,0 +1,6 @@
+id,category,title,embedding
+1,animals,Urban fox,"[1,0,0]"
+2,animals,Forest wolf,"[0.92,0.2,0]"
+3,science,Orbital telescope,"[0,0,1]"
+4,animals,Coral ecology,"[0.2,0.9,0]"
+5,architecture,Timber bridge,"[0,0.15,0.9]"

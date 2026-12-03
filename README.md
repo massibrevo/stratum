@@ -44,10 +44,13 @@ Install with `cmake --install build/release --prefix "$PWD/build/install"`. C++ 
 
 ## What Stratum supports
 
-- Persistent local or in-memory databases with `INT64`, `DOUBLE`, `BOOLEAN`, `TEXT`, and SQL `NULL`.
+- Persistent local or in-memory databases with `INT64`, `DOUBLE`, `BOOLEAN`, `TEXT`, dense `VECTOR` columns, and SQL `NULL`.
 - CSV import with full-column type inference, an explicit schema, or lossless text mode.
 - SQL filters, expressions, joins, grouping, aggregate functions, ordering, limits, and query plans.
 - Non-recursive common table expressions and derived tables in `FROM` and `JOIN`.
+- SQL set operations and inner, left, right, full outer, and cross joins.
+- Exact vector search and persistent IVF indexes for cosine and Euclidean queries, with append-aware search and incremental refresh. [Vector search guide](docs/vector-search.md)
+- Ranking windows, running totals, moving averages, and `QUALIFY` for top results within each group.
 - `CREATE TABLE`, `CREATE TABLE AS SELECT`, `INSERT`, `UPDATE`, `DELETE`, `DROP TABLE`, `SHOW TABLES`, and `DESCRIBE`.
 - Immutable column blocks that can skip irrelevant rows, incremental CSV imports, and metadata-only counts.
 - Optional row and working-memory budgets, disk-backed sorts and equality joins, and parallel filtered counts.

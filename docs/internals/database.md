@@ -10,6 +10,8 @@ For a simple numeric comparison or an AND of such comparisons, the executor cons
 
 The managed memory budget covers decoded persisted columns and major SELECT buffers. It accounts conservatively for retained results, grouping, DISTINCT, and CTEs. Temporary operator values, runtime allocations, thread stacks, and metadata count toward process RAM independently. Budgeted sorts write sorted runs and merge them with two input records at a time. Equality joins can use a disk-backed hash index when the estimated right-side index consumes too much budget. High-cardinality groups and oversized result sets fail with a resource-limit error. Use LIMIT or `--max-rows` to bound the returned rows.
 
+Window queries buffer filtered rows or the groups that pass HAVING. They order each partition and reuse aggregate summaries in a range tree, so a moving frame does not rescan all its rows for every result. An aggregate range lookup takes logarithmic work in the partition size. Windows keep these buffers in managed memory and return a resource-limit error if they cannot fit.
+
 The `rows_scanned` metric counts rows visited by scans and join processing, including nested SELECTs. Blocks excluded before reading increment `blocks_skipped`. Logical storage bytes include the metadata and the payloads read by query operators. OS buffering and read-ahead affect physical I/O. The `spill_bytes_written` metric counts scratch writes, including sorted-run merges and hash index updates.
 
 ## Directory storage

@@ -21,6 +21,11 @@ Schema::Schema(std::vector<ColumnDefinition> columns) : columns_(std::move(colum
         if (!names.insert(column.name).second) {
             throw Error(ErrorCode::invalid_schema, "duplicate column name '" + column.name + "'");
         }
+        if (column.dimensions > max_vector_dimensions ||
+            (column.dimensions != 0 && column.type != DataType::vector)) {
+            throw Error(ErrorCode::invalid_schema,
+                        "invalid dimensions for column '" + column.name + "'");
+        }
         if (type_name(column.type) == "unknown") {
             throw Error(ErrorCode::invalid_schema, "unknown type for column '" + column.name + "'");
         }

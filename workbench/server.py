@@ -53,7 +53,7 @@ def locate_binary(explicit):
 def is_read_query(sql):
     position = 0
     while position < len(sql):
-        if sql[position].isspace():
+        if sql[position].isspace() or sql[position] == "(":
             position += 1
         elif sql.startswith("--", position):
             newline = sql.find("\n", position + 2)
@@ -105,10 +105,12 @@ class Workspace:
         args.extend(self.query_options)
         return self.run(args, sql.encode("utf-8"), timeout=60 if is_read_query(sql) else None)
 
-    def import_csv(self, table, path, text=False):
+    def import_csv(self, table, path, text=False, schema=None):
         args = ["import", table, str(path)]
         if text:
             args.append("--text")
+        if schema:
+            args.extend(["--schema", schema])
         return self.run(args)
 
     def load_sample(self):
@@ -191,6 +193,10 @@ class Handler(BaseHTTPRequestHandler):
             parameters = parse_qs(url.query, max_num_fields=4)
             table = parameters.get("table", [""])[0]
             text = parameters.get("text", ["0"])[0] == "1"
+            schema = parameters.get("schema", [""])[0]
+            if len(schema) > 2048 or "\x00" in schema or (text and schema):
+                raise RequestError(HTTPStatus.BAD_REQUEST,
+                                   "Provide a column schema up to 2,048 characters or use text mode.")
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", table):
                 raise RequestError(HTTPStatus.BAD_REQUEST,
                                    "Use 1–63 lowercase letters, digits or underscores for the table name.")
@@ -198,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             with tempfile.TemporaryDirectory(prefix="stratum-upload-") as directory:
                 path = Path(directory) / "upload.csv"
                 path.write_bytes(csv)
-                self.send_json(workspace.import_csv(table, path, text))
+                self.send_json(workspace.import_csv(table, path, text, schema))
         elif url.path == "/api/sample":
             self.read_body(64, "application/json")
             self.send_json(workspace.load_sample())

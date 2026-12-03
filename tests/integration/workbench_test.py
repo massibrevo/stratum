@@ -71,9 +71,21 @@ def main():
             assert status == 200 and json.loads(payload)["rows"] == 2, payload
             assert query(parts, "UPDATE notes SET label='changed' WHERE id=1")["affectedRows"] == 1
             assert query(parts, "SELECT label FROM notes ORDER BY id")["rows"] == [["changed"], ["beta"]]
+            rolling = query(parts, "SELECT id, SUM(id) OVER (ORDER BY id ROWS 1 PRECEDING) AS total, "
+                                   "COUNT(*) FILTER (WHERE id=2) OVER () AS selected "
+                                   "FROM notes ORDER BY id")
+            assert rolling["rows"] == [["1", "1", "1"], ["2", "3", "1"]], rolling
             status, payload = call(parts, "POST", "/api/import?table=notes",
                                    b"id,label\n3,gamma\n", "application/octet-stream")
             assert status == 400 and "already exists" in json.loads(payload)["error"], payload
+            status, payload = call(parts, "POST", "/api/import?table=documents&schema=id%3Aint64%2Cembedding%3Avector%283%29",
+                                   b'id,embedding\n1,"[1,0,0]"\n2,"[0,1,0]"\n', "application/octet-stream")
+            assert status == 200 and json.loads(payload)["rows"] == 2, payload
+            nearest = query(parts, "SELECT id, embedding, array_cosine_distance(embedding,[1,0,0]) AS distance "
+                                   "FROM documents ORDER BY distance, id LIMIT 1")
+            assert nearest["rows"] == [["1", [1, 0, 0], 0]], nearest
+            assert nearest["columns"][1]["type"] == "vector", nearest
+            assert query(parts, "SELECT id FROM documents EXCEPT SELECT 2")["rows"] == [["1"]]
         finally:
             process.terminate()
             process.communicate(timeout=10)

@@ -15,7 +15,7 @@ stratum sql --db ./stratum-backup 'SHOW TABLES'
 
 Backup holds the database writer lock, copies the committed manifests and their referenced blocks, and checks the copy before publishing it. Use a new directory outside the database as the destination. Readers can continue while the backup is made. To restore, open the verified backup as a database or copy it to a new location while it has no writers. Keep backups on separate storage if recovery must survive the loss of the original disk.
 
-The checksum detects corruption in manifests and in the column payloads it verifies. The `verify` command reads every committed column, including columns a projected query can skip. Version 1 and 2 tables use structural validation.
+The `verify` command checks manifests, every committed column, and the headers and posting lists of persistent IVF indexes. Version 1 and 2 tables use structural validation. Backups contain the table data and schemas. Recreate any IVF indexes on the restored database. [Vector search guide](vector-search.md#use-an-ivf-index)
 
 ## Upgrade existing data
 
